@@ -107,12 +107,12 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
       <div class="logo">🎵</div>
       <div><h1>一语成歌</h1><small>小白 AI 写歌工作台 · 融合 ACE-Step / YuE / Suno 工作流</small></div>
     </div>
-    <div class="badge" id="modeBadge">体验模式 · 待接入引擎</div>
+    <div class="badge" id="modeBadge">免费 AI 写词 · 音频引擎待接</div>
   </header>
 
   <div class="hero">
     <h2>一句话，写成一首歌</h2>
-    <p>不用懂乐理、不用装软件：写下心情，挑个风格，歌词和结构自动铺好，接上引擎就能出整首带人声的歌。</p>
+    <p>不用懂乐理、不用装软件：写下心情，挑个风格，免费 AI 当场写完整首歌词，接上引擎就能出带人声的歌。</p>
   </div>
 
   <div class="grid">
@@ -159,14 +159,21 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
           <input id="title" placeholder="自动根据灵感命名">
         </div>
       </div>
+      <div class="field">
+        <label for="lyricMode">写词方式</label>
+        <select id="lyricMode">
+          <option value="ai" selected>✨ 免费 AI 写词（Pollinations，免 Key，需联网）</option>
+          <option value="local">⚡ 本地模板（秒出、可离线）</option>
+        </select>
+      </div>
       <button class="btn btn-main" id="genBtn">✨ 生成歌词与歌曲方案</button>
-      <div class="hint" style="text-align:center;margin-top:9px">当前体验版：本地生成歌词/结构；接入引擎后同一按钮直接出音频</div>
+      <div class="hint" style="text-align:center;margin-top:9px">AI 写词免费免 Key；接入音频引擎后同一按钮直接出整首歌</div>
     </div>
 
     <!-- 右：结果 -->
     <div class="card">
       <div class="section-title"><span class="dot"></span>2. 你的歌</div>
-      <div class="status" id="statusBox"><span class="led"></span><span id="statusText">引擎未配置 · 当前为本地体验模式</span></div>
+      <div class="status" id="statusBox"><span class="led"></span><span id="statusText">免费 AI 写词已就绪 · 音频引擎未配置</span></div>
       <div class="field">
         <label for="songTitle">歌名</label>
         <input id="songTitle" placeholder="点左侧按钮后自动生成" readonly>
@@ -181,6 +188,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn btn-ghost" id="copyLyrics">复制歌词</button>
+        <button class="btn btn-ghost" id="regenBtn">✍️ 换一版词</button>
         <button class="btn btn-ghost" id="copyPrompt">复制提示词</button>
         <button class="btn btn-ghost" id="exportBtn">导出 .txt</button>
       </div>
@@ -198,15 +206,15 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
 
   <div class="steps">
     <div class="step"><div class="n">STEP 01</div><h4>写一句话</h4><p>把心情、场景或故事告诉我，不需要任何乐理知识。</p></div>
-    <div class="step"><div class="n">STEP 02</div><h4>自动编排</h4><p>生成歌名、曲风提示词、主歌/副歌/桥段结构与完整歌词。</p></div>
+    <div class="step"><div class="n">STEP 02</div><h4>AI 写词</h4><p>免费 AI 按歌名、曲风与主歌/副歌结构写完整歌词（也支持离线模板）。</p></div>
     <div class="step"><div class="n">STEP 03</div><h4>一键成曲</h4><p>接入 ACE-Step 1.5 / YuE2 / Suno 兼容 API 后，直接出带人声的整首歌。</p></div>
   </div>
 
   <details>
-    <summary>⚙️ 接入生成引擎（给部署者看）</summary>
+    <summary>⚙️ 免费方案与接入生成引擎</summary>
     <p style="font-size:13px;color:var(--muted);margin-top:10px">
-      本站已内置标准 <code>POST /api/generate</code> 接口协议。当前为纯前端体验版，无需 Key 即可写词；
-      接入引擎后，页面会自动切换为「一键出歌」。推荐两条路：
+      写词已接入免 Key 的 <code>https://text.pollinations.ai/openai</code>（浏览器直连，CORS 开放），失败自动回退本地模板。
+      音频已预留标准 <code>POST /api/generate</code> 接口协议，接入后页面自动切换为「一键出歌」。两条路：
     </p>
     <pre>方式 A · 云端 Suno 兼容 API（最快，无需显卡）
   在 Cloudflare Worker 里配置 SUNO_API_KEY 与 SUNO_BASE_URL，
@@ -224,7 +232,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
   resp: { audioUrl: "https://...mp3", taskId?: "..." }</pre>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · 前端体验版 v1.0</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.1（免费 AI 写词）</footer>
 </div>
 <div class="toast" id="toast"></div>
 

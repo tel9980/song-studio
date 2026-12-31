@@ -19,6 +19,8 @@
   // 后端引擎配置：部署后写入 <script>window.SONG_STUDIO_CONFIG={apiBase:''}</script> 即可自动切换
   const cfg = window.SONG_STUDIO_CONFIG || {};
   const API_BASE = (cfg.apiBase || '').replace(/\/$/, '');
+  const LYRIC_API = cfg.lyricApi || 'https://text.pollinations.ai/openai';
+  const AI_MODELS = ['openai', 'openai-fast'];
 
   function loadSongs() {
     try { return JSON.parse(localStorage.getItem('song_studio_songs') || '[]'); } catch { return []; }
@@ -54,6 +56,7 @@
       $('idea').focus();
     });
     $('genBtn').addEventListener('click', generate);
+    $('regenBtn').addEventListener('click', () => generate(true));
     $('copyLyrics').addEventListener('click', () => copy($('lyrics').textContent, '歌词已复制'));
     $('copyPrompt').addEventListener('click', () => copy($('prompt').value, '提示词已复制'));
     $('exportBtn').addEventListener('click', exportTxt);
@@ -63,8 +66,47 @@
       $('statusBox').classList.add('ready');
       $('statusText').textContent = '引擎已连接 · 生成歌词后可一键出音频';
       $('genBtn').textContent = '✨ 生成整首歌（含歌词 + 音频）';
+    } else {
+      $('statusBox').classList.add('ready');
     }
     renderSongs();
+  }
+
+  function buildLyricPrompt(title, idea, styles, mood, voice, length) {
+    const mins = length === 'short' ? '约1分钟，主歌1段+副歌1段+桥段+尾奏' : length === 'long' ? '约3分半，主歌2段+预副歌+副歌2段+桥段+尾奏' : '约2分半，主歌2段+预副歌+副歌2段+桥段+尾奏';
+    return [
+      '你是专业的华语流行歌曲作词人。请根据下面的灵感写一首完整、可演唱的中文歌词。',
+      '要求：句子口语自然、有画面感和情绪递进，押韵顺口，每句不超过18个字；不要解释、不要附注、不要给乐理说明。',
+      `歌名：《${title}》`,
+      `灵感：${idea.trim()}`,
+      `曲风：${styles.join('、')}｜情绪：${mood}｜演唱：${voice}｜篇幅：${mins}`,
+      '严格按以下结构输出，段落标签单独一行：',
+      '[Intro]\n（一句简短氛围描述）\n\n[Verse 1]\n4–6句\n\n[Pre-Chorus]\n2–4句\n\n[Chorus]\n4–6句，要抓耳、点题，重复歌名或核心意象\n\n[Verse 2]\n4–6句\n\n[Chorus]\n4–6句\n\n[Bridge]\n2–4句，情绪转折\n\n[Outro]\n2–3句，收束余味'
+    ].join('\n');
+  }
+
+  async function aiLyrics(title, idea, styles, mood, voice, length) {
+    const userPrompt = buildLyricPrompt(title, idea, styles, mood, voice, length);
+    let lastErr;
+    for (const model of AI_MODELS) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 45000);
+        const res = await fetch(LYRIC_API, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, messages: [{ role: 'user', content: userPrompt }] }),
+          signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        const text = data?.choices?.[0]?.message?.content?.trim();
+        if (!text || text.length < 60) throw new Error('返回内容过短');
+        return text.replace(/^```[\w]*\s*/m, '').replace(/\s*```$/m, '').trim();
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error('AI 写词不可用');
   }
 
   function copy(text, ok) {
@@ -160,7 +202,7 @@
     ].join('\n');
   }
 
-  async function generate() {
+  async function generate(forceRegen) {
     const idea = $('idea').value.trim();
     if (!idea) { toast('先写一句话灵感吧 ✍️'); $('idea').focus(); return; }
     const btn = $('genBtn');
@@ -168,20 +210,38 @@
     const mood = $('mood').value;
     const voice = $('voice').value;
     const length = $('length').value;
-    const seed = hash(idea + styles.join());
+    const seed = hash(idea + styles.join() + (forceRegen ? Date.now() : ''));
     const title = makeTitle(idea, seed);
-    const lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed);
     const prompt = buildPrompt(title, idea, styles, mood, voice, length);
+
+    btn.disabled = true;
+    let lyrics, source = 'template';
+    if ($('lyricMode').value === 'ai') {
+      $('statusText').textContent = '免费 AI 正在写词，请稍候…';
+      try {
+        lyrics = await aiLyrics(title, idea, styles, mood, voice, length);
+        source = 'ai';
+      } catch (e) {
+        lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed);
+        toast('AI 写词暂时连不上，已自动用本地模板 🎶');
+      }
+    } else {
+      lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed);
+    }
 
     $('songTitle').value = title;
     $('prompt').value = prompt;
     $('lyrics').textContent = lyrics;
-    state.current = { id: Date.now(), title, idea, styles, mood, voice, lyrics, prompt, createdAt: new Date().toLocaleString('zh-CN') };
+    state.current = { id: Date.now(), title, idea, styles, mood, voice, lyrics, prompt, source, createdAt: new Date().toLocaleString('zh-CN') };
 
-    btn.disabled = true;
+    if (!API_BASE) {
+      $('statusText').textContent = source === 'ai'
+        ? '免费 AI 写词完成 · 接入音频引擎后可一键出歌'
+        : '本地模板写词完成 · 接入音频引擎后可一键出歌';
+    }
     try {
       if (API_BASE) await callEngine(state.current);
-      else toast('歌词与方案已生成，接入引擎后可一键出歌 🎶');
+      else toast(source === 'ai' ? 'AI 写词完成 🎶' : '歌词与方案已生成 🎶');
     } finally {
       btn.disabled = false;
     }
@@ -247,7 +307,9 @@
     if (load) {
       const s = state.songs[Number(load.dataset.load)];
       state.current = s; $('songTitle').value = s.title; $('prompt').value = s.prompt; $('lyrics').textContent = s.lyrics;
-      $('idea').value = s.idea; toast('已载入《' + s.title + '》');
+      $('idea').value = s.idea;
+      $('statusText').textContent = s.audioUrl ? '已载入 · 可直接试听' : '已载入《' + s.title + '》· 音频引擎未配置';
+      toast('已载入《' + s.title + '》');
     } else if (del) {
       state.songs.splice(Number(del.dataset.del), 1); saveSongs(); renderSongs(); toast('已删除');
     } else if (play) {

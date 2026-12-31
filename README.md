@@ -2,10 +2,13 @@
 
 一句话生成整首歌：无需乐理、无需装软件，输入灵感即可自动完成歌名、曲风提示词、主歌/副歌/桥段结构与完整歌词；接入生成引擎后，同一按钮直接出带人声的整首音频。
 
+**v1.1 已内置免费 AI 写词**：浏览器直连 `https://text.pollinations.ai/openai`（免 Key、CORS 开放、实测通过），支持「换一版词」；网络不可用或接口限流时自动回退本地模板，零成本可用。
+
 ## 当前状态
 
-- **体验版（纯前端）**：歌词、结构、提示词本地即时生成，作品保存在浏览器 localStorage，无需任何 Key。
-- **引擎接口已预留**：`POST /api/generate` + `GET /api/task/:id`，配置后页面自动切换为「一键出歌」。
+- **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。
+- **音频引擎接口已预留**：`POST /api/generate` + `GET /api/task/:id`，配置后页面自动切换为「一键出歌」。
+- **关于免费整首音频**：Cloudflare Workers AI 无音乐生成模型；Hugging Face 免费 Space 的匿名 API 受 ZeroGPU 时长/安全校验限制，仅可在网页手动试生成；真正免费稳定出整首歌需本机 GPU（ACE-Step-1.5 / YuE）或付费云端 API。
 
 ## 融合的开源方案
 
@@ -35,6 +38,8 @@ python3 -m http.server 8080
 ```html
 <script>window.SONG_STUDIO_CONFIG = { apiBase: "https://你的-worker.workers.dev" };</script>
 ```
+
+也可只覆盖写词接口：`window.SONG_STUDIO_CONFIG = { lyricApi: "https://你的兼容 OpenAI 端点" }`。
 
 Worker 侧实现以下接口（Key 只保存在服务端，切勿写进前端）：
 
