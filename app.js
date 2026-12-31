@@ -69,6 +69,7 @@
     } else {
       $('statusBox').classList.add('ready');
     }
+    initMv();
     renderSongs();
   }
 
@@ -85,8 +86,7 @@
     ].join('\n');
   }
 
-  async function aiLyrics(title, idea, styles, mood, voice, length) {
-    const userPrompt = buildLyricPrompt(title, idea, styles, mood, voice, length);
+  async function askAI(userPrompt) {
     let lastErr;
     for (const model of AI_MODELS) {
       try {
@@ -102,11 +102,17 @@
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         const text = data?.choices?.[0]?.message?.content?.trim();
-        if (!text || text.length < 60) throw new Error('返回内容过短');
+        if (!text || text.length < 20) throw new Error('返回内容过短');
         return text.replace(/^```[\w]*\s*/m, '').replace(/\s*```$/m, '').trim();
       } catch (e) { lastErr = e; }
     }
-    throw lastErr || new Error('AI 写词不可用');
+    throw lastErr || new Error('AI 不可用');
+  }
+
+  async function aiLyrics(title, idea, styles, mood, voice, length) {
+    const text = await askAI(buildLyricPrompt(title, idea, styles, mood, voice, length));
+    if (text.length < 60) throw new Error('返回内容过短');
+    return text;
   }
 
   function copy(text, ok) {
@@ -232,6 +238,10 @@
     $('songTitle').value = title;
     $('prompt').value = prompt;
     $('lyrics').textContent = lyrics;
+    delete $('lyrics').dataset.placeholder;
+    mvRefreshTimeline(); mv.story = [];
+    $('storyboard').innerHTML = '<div class="empty">歌词已更新，点「生成 MV 分镜脚本」🎬</div>';
+    drawMv(0);
     state.current = { id: Date.now(), title, idea, styles, mood, voice, lyrics, prompt, source, createdAt: new Date().toLocaleString('zh-CN') };
 
     if (!API_BASE) {
@@ -315,6 +325,10 @@
     if (load) {
       const s = state.songs[Number(load.dataset.load)];
       state.current = s; $('songTitle').value = s.title; $('prompt').value = s.prompt; $('lyrics').textContent = s.lyrics;
+      delete $('lyrics').dataset.placeholder;
+      mvRefreshTimeline(); mv.story = [];
+      $('storyboard').innerHTML = '<div class="empty">歌词已更新，点「生成 MV 分镜脚本」🎬</div>';
+      drawMv(0);
       $('idea').value = s.idea;
       $('statusText').textContent = s.audioUrl ? '已载入 · 可直接试听' : '已载入《' + s.title + '》· 音频引擎未配置';
       toast('已载入《' + s.title + '》');
@@ -325,6 +339,356 @@
       $('audio').src = s.audioUrl; $('player').classList.add('show'); $('audio').play();
     }
   });
+
+  /* ================= 3. 歌词 MV 工坊 ================= */
+  const MV_SEC = { short: 60, normal: 150, long: 210 };
+  const mv = { lines: [], timeline: [], story: [], duration: 150, playing: false, simStart: 0, raf: 0 };
+
+  function parseLyrics(text) {
+    const out = []; let section = '';
+    for (const raw of String(text || '').split('\n')) {
+      const line = raw.trim(); if (!line) continue;
+      const m = line.match(/^\[([^\]]+)\]$/);
+      if (m) { section = m[1].split('·')[0].trim(); continue; }
+      if (/^[（(].*[）)]$/.test(line)) continue;
+      out.push({ section, text: line });
+    }
+    return out;
+  }
+
+  function buildTimeline(lines, total) {
+    if (!lines.length) return [];
+    const lead = Math.min(6, total * 0.06), tail = Math.min(5, total * 0.05);
+    const usable = Math.max(5, total - lead - tail);
+    const weights = lines.map(l => Math.max(4, Array.from(l.text.replace(/\s/g, '')).length));
+    const sum = weights.reduce((a, b) => a + b, 0);
+    let t = lead;
+    return lines.map((l, i) => {
+      const d = usable * weights[i] / sum;
+      const seg = { ...l, start: t, end: t + d };
+      t += d; return seg;
+    });
+  }
+
+  function mvHasAudioSrc() {
+    const a = $('mvAudio');
+    return !!(a && a.getAttribute('src'));
+  }
+
+  function mvDuration() {
+    const a = $('mvAudio');
+    if (mvHasAudioSrc() && isFinite(a.duration) && a.duration > 0) return a.duration;
+    return MV_SEC[$('length').value] || 150;
+  }
+
+  function mvRefreshTimeline() {
+    mv.duration = mvDuration();
+    const ly = $('lyrics');
+    mv.lines = parseLyrics(ly.dataset.placeholder ? '' : ly.textContent);
+    mv.timeline = buildTimeline(mv.lines, mv.duration);
+  }
+
+  function mvStopLoop() {
+    if (mv.raf) cancelAnimationFrame(mv.raf);
+    mv.raf = 0; mv.playing = false;
+  }
+
+  function mvEnsureLoop() {
+    if (mv.raf) return;
+    mv.playing = true;
+    mv.raf = requestAnimationFrame(mvLoop);
+  }
+
+  function mvLoop() {
+    mv.raf = 0;
+    const a = $('mvAudio');
+    const useAudio = mvHasAudioSrc();
+    const t = useAudio ? a.currentTime : (performance.now() - mv.simStart) / 1000;
+    drawMv(t);
+    if (t >= mvDuration() - 0.02 || (useAudio && a.ended)) { mv.playing = false; return; }
+    mv.raf = requestAnimationFrame(mvLoop);
+  }
+
+  function fmtClock(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  function srtTime(sec) {
+    const ms = Math.max(0, Math.round(sec * 1000));
+    const h = Math.floor(ms / 3600000), m = Math.floor(ms % 3600000 / 60000), s = Math.floor(ms % 60000 / 1000), r = ms % 1000;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(r).padStart(3, '0')}`;
+  }
+
+  function drawMv(t) {
+    const c = $('mvCanvas'); if (!c) return;
+    const ctx = c.getContext('2d'); const W = c.width, H = c.height;
+    ctx.clearRect(0, 0, W, H);
+    const g = ctx.createLinearGradient(0, 0, W, H);
+    g.addColorStop(0, '#0b0d17'); g.addColorStop(1, '#191d3a');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+    const ox = W / 2 + Math.sin(t * 0.33) * 280, oy = H * 0.42 + Math.cos(t * 0.27) * 90;
+    const rg = ctx.createRadialGradient(ox, oy, 0, ox, oy, 380);
+    rg.addColorStop(0, 'rgba(139,92,246,.38)'); rg.addColorStop(1, 'rgba(139,92,246,0)');
+    ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
+    const ox2 = W * 0.78 - Math.sin(t * 0.21) * 200, oy2 = H * 0.66;
+    const rg2 = ctx.createRadialGradient(ox2, oy2, 0, ox2, oy2, 300);
+    rg2.addColorStop(0, 'rgba(236,72,153,.22)'); rg2.addColorStop(1, 'rgba(236,72,153,0)');
+    ctx.fillStyle = rg2; ctx.fillRect(0, 0, W, H);
+
+    const title = $('songTitle').value || '未命名';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = '600 26px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = 'rgba(196,181,253,.55)';
+    ctx.fillText('♪ ' + title, W / 2, 56);
+
+    const tl = mv.timeline;
+    if (!tl.length) {
+      ctx.font = '600 34px "PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = 'rgba(226,232,255,.45)';
+      ctx.fillText('先写好歌词，歌词会在播放时逐字点亮', W / 2, H / 2);
+      return;
+    }
+    let idx = tl.findIndex(s => t >= s.start && t < s.end);
+    if (idx < 0) idx = t < tl[0].start ? 0 : tl.length - 1;
+    const seg = tl[idx];
+
+    ctx.textAlign = 'left';
+    ctx.font = '600 22px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = 'rgba(34,211,238,.75)';
+    ctx.fillText(seg.section || '', 42, 44);
+
+    const chars = Array.from(seg.text);
+    const fs = Math.max(34, Math.min(64, Math.floor(1120 / Math.max(6, chars.length))));
+    ctx.font = `800 ${fs}px "PingFang SC","Microsoft YaHei",sans-serif`;
+    const widths = chars.map(ch => ctx.measureText(ch).width);
+    const total = widths.reduce((a, b) => a + b, 0);
+    const p = Math.min(1, Math.max(0, (t - seg.start) / Math.max(0.1, seg.end - seg.start)));
+    const active = Math.floor(p * chars.length);
+    let x = (W - total) / 2;
+    const y = H / 2;
+    chars.forEach((ch, i) => {
+      if (i < active) {
+        ctx.shadowColor = 'rgba(236,72,153,.55)'; ctx.shadowBlur = 18;
+        ctx.fillStyle = '#fff';
+      } else {
+        ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(226,232,255,.32)';
+      }
+      ctx.fillText(ch, x, y);
+      x += widths[i];
+    });
+    ctx.shadowBlur = 0;
+
+    const next = tl[idx + 1];
+    if (next) {
+      ctx.textAlign = 'center';
+      ctx.font = '600 26px "PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = 'rgba(226,232,255,.30)';
+      ctx.fillText(next.text, W / 2, H / 2 + fs * 0.95 + 44);
+    }
+
+    const bw = W * 0.72, bx = (W - bw) / 2, by = H - 64;
+    ctx.fillStyle = 'rgba(255,255,255,.10)'; ctx.fillRect(bx, by, bw, 4);
+    const prog = Math.min(1, Math.max(0, t / mvDuration()));
+    const pg = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    pg.addColorStop(0, '#8b5cf6'); pg.addColorStop(1, '#ec4899');
+    ctx.fillStyle = pg; ctx.fillRect(bx, by, bw * prog, 4);
+  }
+
+  const MV_SCENES = [
+    ['雨夜站台，湿漉漉的灯光倒影', '35mm 电影镜头，浅景深，暖色调'],
+    ['城市夜色，车流拉成光轨', '广角远景，逆光，冷暖对比'],
+    ['旧房间逆光，尘埃在光柱里漂浮', '特写镜头，柔焦，环境光'],
+    ['海边黄昏，浪慢慢推上岸', '广角远景，逆光，低饱和'],
+    ['地铁车窗，倒影一掠而过', '中景，浮动镜头，霓虹反光'],
+    ['书桌台灯下，信纸与钢笔', '俯拍特写，暖黄台灯，胶片颗粒'],
+    ['空荡的马路，一个人背影走远', '长焦镜头，雨夜，冷色调'],
+    ['夏日午后，窗帘被风轻轻吹起', '中景，逆光，明亮通透'],
+    ['清晨厨房，水汽慢慢升腾', '特写，逆光，日常生活感'],
+    ['山顶云海，日出刚露头', '广角航拍，金色晨光，大气'],
+    ['老街巷口，路灯刚亮起', '中景，暖色路灯，怀旧'],
+    ['雪夜窗边，玻璃起了一层雾', '特写，冷蓝光线，静物感']
+  ];
+
+  function localStoryboard(lines, styleName) {
+    return lines.map((l, i) => {
+      const [scene, shot] = MV_SCENES[i % MV_SCENES.length];
+      return {
+        ...l,
+        scene: scene + '（' + ['远景', '中景', '特写', '空镜'][i % 4] + '）',
+        prompt: `${styleName}，${scene}，画面情绪对应歌词「${l.text}」，${shot}，16:9 横屏`
+      };
+    });
+  }
+
+  async function aiStoryboard(lines, styleName) {
+    const list = lines.map((l, i) => `${i + 1}. [${l.section || '主歌'}] ${l.text}`).join('\n');
+    const prompt = [
+      '你是 MV 分镜导演。为下面每一句歌词设计一个镜头。',
+      `画面风格：${styleName}。`,
+      '严格输出：每句一行，用 | 分隔三个字段，不要编号、不要解释、不要空行：',
+      '歌词原句 | 画面描述（20字以内） | 即梦AI文生图提示词（中文，含主体、场景、光线、镜头，50字以内）',
+      '歌词如下：',
+      list
+    ].join('\n');
+    const raw = await askAI(prompt);
+    const rows = raw.split('\n').map(s => s.trim()).filter(s => s.includes('|'))
+      .map(s => s.split('|').map(x => x.trim())).filter(r => r.length >= 3);
+    return lines.map((l, i) => {
+      const r = rows.find(x => x[0] && (x[0].includes(l.text) || l.text.includes(x[0]))) || rows[i];
+      if (r && r[1] && r[2]) return { ...l, scene: r[1], prompt: r[2] };
+      const fb = localStoryboard([l], styleName)[0];
+      return { ...l, scene: fb.scene, prompt: fb.prompt };
+    });
+  }
+
+  function renderStoryboard(tl) {
+    mv.story = tl;
+    const box = $('storyboard');
+    if (!tl.length) { box.innerHTML = '<div class="empty">没有可用的歌词行</div>'; return; }
+    box.innerHTML = tl.map((s, i) => `
+      <div class="storyitem">
+        <div class="ln"><span>${i + 1}. ${esc(s.text)}</span><time>${fmtClock(s.start)}–${fmtClock(s.end)}</time></div>
+        <div class="sc">🎞️ ${esc(s.scene)}</div>
+        <div class="pm">🖼️ 即梦AI提示词：${esc(s.prompt)}<span class="cp" data-copy="${i}">复制</span></div>
+      </div>`).join('');
+  }
+
+  function playThrough() {
+    return new Promise(resolve => {
+      const a = $('mvAudio');
+      mvRefreshTimeline();
+      let done = false;
+      const finish = () => { if (done) return; done = true; resolve(); };
+      if (mvHasAudioSrc()) {
+        a.currentTime = 0;
+        const onEnd = () => { a.removeEventListener('ended', onEnd); finish(); };
+        a.addEventListener('ended', onEnd);
+        mvEnsureLoop();
+        a.play().catch(() => { a.removeEventListener('ended', onEnd); finish(); });
+        setTimeout(() => { a.removeEventListener('ended', onEnd); finish(); }, (mv.duration + 8) * 1000);
+      } else {
+        mv.simStart = performance.now();
+        mvEnsureLoop();
+        const iv = setInterval(() => { if (!mv.playing) { clearInterval(iv); finish(); } }, 200);
+      }
+    });
+  }
+
+  async function recordMv() {
+    if (!window.MediaRecorder) return toast('当前浏览器不支持 MediaRecorder，请换 Chrome/Edge');
+    mvRefreshTimeline();
+    if (!mv.lines.length) return toast('先写好歌词再录制 🎬');
+    const canvas = $('mvCanvas'), a = $('mvAudio');
+    let stream;
+    try {
+      stream = canvas.captureStream(30);
+    } catch (e) { return toast('浏览器不支持 canvas 录制'); }
+    let hasAudio = false;
+    try {
+      if (mvHasAudioSrc() && a.captureStream) {
+        const tr = a.captureStream().getAudioTracks()[0];
+        if (tr) { stream.addTrack(tr); hasAudio = true; }
+      }
+    } catch (e) { /* 跨域音频无法捕获 */ }
+    const types = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+    const mimeType = types.find(t => MediaRecorder.isTypeSupported(t));
+    if (!mimeType) return toast('浏览器不支持 WebM 录制');
+    const chunks = [];
+    const rec = new MediaRecorder(stream, { mimeType });
+    rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      const blob = new Blob(chunks, { type: 'video/webm' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = ($('songTitle').value || 'song') + '_MV.webm';
+      link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 8000);
+      toast(hasAudio ? 'MV 录制完成 🎬（含音轨）' : 'MV 录制完成 🎬（无声，可在剪映配乐）');
+    };
+    const btn = $('mvRec');
+    btn.disabled = true; btn.textContent = '录制中…';
+    rec.start();
+    await playThrough();
+    if (rec.state !== 'inactive') rec.stop();
+    btn.disabled = false; btn.textContent = '⏺ 录制导出 WebM';
+  }
+
+  function downloadSrt() {
+    mvRefreshTimeline();
+    const tl = mv.story.length ? mv.story : mv.timeline;
+    if (!tl.length) return toast('先把歌词写出来');
+    const srt = tl.map((s, i) => `${i + 1}\n${srtTime(s.start)} --> ${srtTime(s.end)}\n${s.text}\n`).join('\n');
+    const blob = new Blob([srt], { type: 'text/plain;charset=utf-8' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = ($('songTitle').value || 'song') + '.srt';
+    link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 8000);
+    toast('SRT 已下载，可导入剪映 / OpenFilm');
+  }
+
+  function copyStory() {
+    if (!mv.story.length) return toast('先生成 MV 分镜脚本');
+    copy(mv.story.map((s, i) => `${i + 1}. ${s.text}\n画面：${s.scene}\n即梦提示词：${s.prompt}`).join('\n\n'), '分镜脚本已复制');
+  }
+
+  async function makeStoryboard() {
+    mvRefreshTimeline();
+    if (!mv.lines.length) return toast('先写好歌词再来 🎬');
+    const btn = $('mvStory');
+    const styleName = $('mvStyle').value || '电影感写实';
+    btn.disabled = true; btn.textContent = '生成中…';
+    let tl;
+    try {
+      tl = await aiStoryboard(mv.lines, styleName);
+    } catch (e) {
+      tl = localStoryboard(mv.lines, styleName);
+      toast('AI 分镜暂时连不上，已用本地模板 🎬');
+    }
+    tl = tl.map((x, i) => ({ ...x, start: mv.timeline[i]?.start ?? 0, end: mv.timeline[i]?.end ?? 0 }));
+    renderStoryboard(tl);
+    btn.disabled = false; btn.textContent = '🎬 生成 MV 分镜脚本';
+    toast('分镜已生成，可复制提示词去即梦AI');
+  }
+
+  function initMv() {
+    mvRefreshTimeline();
+    drawMv(0);
+    const a = $('mvAudio');
+    a.addEventListener('play', () => { mvRefreshTimeline(); mvEnsureLoop(); });
+    a.addEventListener('pause', () => { mvStopLoop(); });
+    a.addEventListener('ended', () => { mvStopLoop(); });
+    a.addEventListener('loadedmetadata', () => { mvRefreshTimeline(); drawMv(a.currentTime || 0); });
+
+    $('mvUseSong').addEventListener('click', () => {
+      const url = state.current && state.current.audioUrl;
+      if (!url) return toast('还没有成曲音频：先接入音频引擎，或选本机音频文件');
+      a.src = url; a.load(); mvRefreshTimeline();
+      toast('已载入成曲音频，点「播放预览」🎧');
+    });
+    $('mvFile').addEventListener('change', e => {
+      const f = e.target.files[0]; if (!f) return;
+      a.src = URL.createObjectURL(f); a.load(); mvRefreshTimeline();
+      toast('已载入本机音频：' + f.name);
+    });
+    $('mvPlay').addEventListener('click', () => {
+      if (mvHasAudioSrc()) {
+        if (a.paused) { mvRefreshTimeline(); a.play().catch(() => toast('音频播放被浏览器拦截，请再点一次')); } else a.pause();
+      } else {
+        if (mv.playing) { mvStopLoop(); } else { mvRefreshTimeline(); mv.simStart = performance.now(); mvEnsureLoop(); }
+      }
+    });
+    $('mvRec').addEventListener('click', recordMv);
+    $('mvStory').addEventListener('click', makeStoryboard);
+    $('mvSrt').addEventListener('click', downloadSrt);
+    $('mvCopyStory').addEventListener('click', copyStory);
+    $('length').addEventListener('change', () => { if (!mv.playing) { mvRefreshTimeline(); drawMv(0); } });
+    $('storyboard').addEventListener('click', e => {
+      const el = e.target.closest('[data-copy]'); if (!el) return;
+      const s = mv.story[Number(el.dataset.copy)];
+      if (s) copy(s.prompt, '即梦AI提示词已复制');
+    });
+  }
 
   init();
 })();

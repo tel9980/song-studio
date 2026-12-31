@@ -2,12 +2,14 @@
 
 一句话生成整首歌：无需乐理、无需装软件，输入灵感即可自动完成歌名、曲风提示词、主歌/副歌/桥段结构与完整歌词；接入生成引擎后，同一按钮直接出带人声的整首音频。
 
-**v1.2 已内置免费 AI 写词 + 音频 Worker**：写词浏览器直连 `https://text.pollinations.ai/openai`（免 Key、CORS 开放、实测通过），支持「换一版词」；网络不可用或接口限流时自动回退本地模板。音频 Worker 已部署，填入密钥即可一键出歌。
+**v1.3 已内置免费 AI 写词 + 音频 Worker + 歌词 MV 工坊**：写词浏览器直连 `https://text.pollinations.ai/openai`（免 Key、CORS 开放、实测通过），支持「换一版词」；网络不可用或接口限流时自动回退本地模板。音频 Worker 已部署，填入密钥即可一键出歌。歌词 MV 工坊把歌词做成一页「逐字点亮」预览，并能导出 SRT 字幕、WebM 视频与分镜脚本（含即梦AI 提示词）。
 
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。
 - **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `SUNO_API_KEY` 或 `LYRIA_API_KEY` 后自动一键出歌。
+- **歌词 MV 工坊（纯前端）**：Canvas 16:9 逐字点亮歌词预览（用成曲音频或本机音频驱动，无音频时按歌曲时长自动推演）；`MediaRecorder` 录制导出 WebM；免费 AI 为每句歌词生成分镜 + 即梦AI 提示词（失败时回退本地模板）；下载 SRT 字幕可直接导入剪映 / OpenFilm。
+- **免费做 MV 的组合**：剪映 + 妙音AI / 即梦AI（全程免费），或开源 MIT 的 [OpenFilm](https://github.com/openfilm/openfilm)（本地免费、逐字动画字幕，桌面版或 `npx skills add openfilm/openfilm`）。
 - **关于免费整首音频**：Cloudflare Workers AI 无音乐生成模型；Hugging Face 免费 Space 的匿名 API 受 ZeroGPU 时长/安全校验限制，仅可在网页手动试生成；真正免费稳定出整首歌需本机 GPU（ACE-Step-1.5 / YuE）或付费云端 API。
 
 ## 融合的开源方案
