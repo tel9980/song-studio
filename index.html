@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>一语成歌 · 小白AI写歌工作台</title>
+<meta name="description" content="一句话生成整首歌：从灵感到歌词、风格与分轨，零门槛的AI写歌工作台。">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎵</text></svg>">
+<style>
+:root{
+  --bg:#0b0d17; --bg2:#111426; --card:#171b31; --card2:#1d2240;
+  --line:#2a3054; --txt:#f2f4ff; --muted:#9aa3c7; --dim:#6f789e;
+  --p1:#8b5cf6; --p2:#ec4899; --p3:#22d3ee; --ok:#34d399; --warn:#fbbf24;
+  --r:18px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  background:radial-gradient(900px 500px at 12% -10%,rgba(139,92,246,.20),transparent 60%),
+             radial-gradient(800px 500px at 90% 5%,rgba(236,72,153,.15),transparent 60%),
+             var(--bg);
+  color:var(--txt); min-height:100vh; line-height:1.6; -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1120px;margin:0 auto;padding:0 20px 80px}
+header{display:flex;align-items:center;justify-content:space-between;padding:24px 0 18px;gap:16px}
+.brand{display:flex;align-items:center;gap:12px}
+.brand .logo{width:42px;height:42px;border-radius:13px;display:grid;place-items:center;font-size:22px;
+  background:linear-gradient(135deg,var(--p1),var(--p2));box-shadow:0 8px 24px rgba(139,92,246,.35)}
+.brand h1{font-size:20px;letter-spacing:.5px}
+.brand small{display:block;font-size:12px;color:var(--muted);font-weight:400}
+.badge{font-size:12px;color:var(--warn);background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.28);
+  padding:6px 12px;border-radius:99px;white-space:nowrap}
+.hero{text-align:center;padding:36px 0 30px}
+.hero h2{font-size:clamp(28px,5vw,44px);line-height:1.25;font-weight:800;letter-spacing:-1px;
+  background:linear-gradient(100deg,#fff 20%,#c4b5fd 60%,#f9a8d4 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{color:var(--muted);margin-top:12px;font-size:15px}
+.card{background:linear-gradient(180deg,var(--card),var(--bg2));border:1px solid var(--line);border-radius:var(--r);padding:24px}
+.grid{display:grid;grid-template-columns:1.15fr .85fr;gap:20px}
+@media(max-width:860px){.grid{grid-template-columns:1fr}}
+label{display:block;font-size:13px;color:var(--muted);margin:0 0 8px;font-weight:600}
+.field{margin-bottom:18px}
+textarea,input,select{
+  width:100%;background:#0e1122;color:var(--txt);border:1px solid var(--line);border-radius:12px;
+  padding:13px 14px;font-size:15px;font-family:inherit;outline:none;transition:border .2s,box-shadow .2s
+}
+textarea{min-height:104px;resize:vertical;line-height:1.7}
+textarea:focus,input:focus,select:focus{border-color:var(--p1);box-shadow:0 0 0 3px rgba(139,92,246,.15)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:520px){.row{grid-template-columns:1fr}}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{cursor:pointer;user-select:none;font-size:13px;padding:7px 13px;border-radius:99px;
+  background:#0e1122;border:1px solid var(--line);color:var(--muted);transition:.18s}
+.chip:hover{border-color:var(--p1);color:var(--txt)}
+.chip.on{background:linear-gradient(135deg,rgba(139,92,246,.28),rgba(236,72,153,.22));border-color:var(--p1);color:#fff}
+.btn{cursor:pointer;border:0;border-radius:13px;font-size:15px;font-weight:700;padding:13px 20px;font-family:inherit;transition:.2s}
+.btn-main{width:100%;background:linear-gradient(100deg,var(--p1),var(--p2));color:#fff;
+  box-shadow:0 10px 28px rgba(139,92,246,.30);font-size:16px;padding:15px}
+.btn-main:hover{filter:brightness(1.08);transform:translateY(-1px)}
+.btn-main:disabled{opacity:.6;cursor:not-allowed;transform:none}
+.btn-ghost{background:#0e1122;border:1px solid var(--line);color:var(--muted);padding:9px 14px;font-size:13px}
+.btn-ghost:hover{color:var(--txt);border-color:var(--p1)}
+.hint{font-size:12px;color:var(--dim);margin-top:7px}
+.presets{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.preset{cursor:pointer;font-size:12px;padding:6px 11px;border-radius:9px;background:rgba(34,211,238,.08);
+  border:1px solid rgba(34,211,238,.22);color:#a5f3fc}
+.preset:hover{background:rgba(34,211,238,.18)}
+.section-title{font-size:15px;font-weight:700;margin-bottom:14px;display:flex;align-items:center;gap:8px}
+.section-title .dot{width:8px;height:8px;border-radius:50%;background:var(--p3)}
+.status{display:flex;align-items:center;gap:10px;background:#0e1122;border:1px solid var(--line);
+  border-radius:12px;padding:12px 14px;font-size:13px;color:var(--muted);margin-bottom:16px}
+.status .led{width:9px;height:9px;border-radius:50%;background:var(--warn);box-shadow:0 0 10px var(--warn);flex:none}
+.status.ready .led{background:var(--ok);box-shadow:0 0 10px var(--ok)}
+.status.ready{color:#a7f3d0}
+.lyrics{background:#0e1122;border:1px solid var(--line);border-radius:12px;padding:16px;
+  font-size:14px;white-space:pre-wrap;min-height:150px;color:#e2e8ff;line-height:1.9}
+.player{display:none;margin-top:16px;padding:16px;border-radius:14px;
+  background:linear-gradient(135deg,rgba(139,92,246,.16),rgba(34,211,238,.10));border:1px solid rgba(139,92,246,.35)}
+.player.show{display:block}
+.player audio{width:100%;margin-top:10px;height:42px}
+.songlist{margin-top:22px}
+.songitem{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;
+  background:#0e1122;border:1px solid var(--line);border-radius:12px;margin-bottom:8px;font-size:13px}
+.songitem b{display:block;font-size:14px}
+.songitem span{color:var(--dim);font-size:12px}
+.empty{color:var(--dim);font-size:13px;text-align:center;padding:18px 0}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:22px}
+@media(max-width:700px){.steps{grid-template-columns:1fr}}
+.step{background:rgba(23,27,49,.65);border:1px solid var(--line);border-radius:14px;padding:15px}
+.step .n{font-size:11px;color:var(--p3);font-weight:800;letter-spacing:1px}
+.step h4{font-size:14px;margin:5px 0 4px}
+.step p{font-size:12px;color:var(--muted)}
+details{margin-top:20px;background:rgba(23,27,49,.5);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+summary{cursor:pointer;font-size:13px;font-weight:700;color:#c4b5fd}
+details pre{background:#0a0c18;border-radius:10px;padding:12px;margin-top:12px;font-size:12px;
+  overflow:auto;color:#a5f3fc;line-height:1.6}
+footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
+.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(20px);opacity:0;
+  background:#1d2240;border:1px solid var(--p1);color:#fff;padding:10px 18px;border-radius:99px;
+  font-size:13px;pointer-events:none;transition:.25s;z-index:99}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">🎵</div>
+      <div><h1>一语成歌</h1><small>小白 AI 写歌工作台 · 融合 ACE-Step / YuE / Suno 工作流</small></div>
+    </div>
+    <div class="badge" id="modeBadge">体验模式 · 待接入引擎</div>
+  </header>
+
+  <div class="hero">
+    <h2>一句话，写成一首歌</h2>
+    <p>不用懂乐理、不用装软件：写下心情，挑个风格，歌词和结构自动铺好，接上引擎就能出整首带人声的歌。</p>
+  </div>
+
+  <div class="grid">
+    <!-- 左：输入 -->
+    <div class="card">
+      <div class="section-title"><span class="dot"></span>1. 说说你想写什么歌</div>
+      <div class="presets" id="presets"></div>
+      <div class="field">
+        <label for="idea">一句话灵感（越具体越好）</label>
+        <textarea id="idea" placeholder="例如：毕业那天下着雨，我在站台等一班再也不会来的车，想写成一首温柔又有点遗憾的华语流行……"></textarea>
+        <div class="hint">可以写场景、心情、想对谁说、或者一句想放进歌里的词。</div>
+      </div>
+      <div class="field">
+        <label>曲风（点选，可多选）</label>
+        <div class="chips" id="styles"></div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="mood">情绪</label>
+          <select id="mood">
+            <option>温柔治愈</option><option>遗憾怀旧</option><option>热血燃向</option>
+            <option>轻快甜蜜</option><option>孤独深夜</option><option>松弛慵懒</option><option>史诗宏大</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="voice">演唱</label>
+          <select id="voice">
+            <option>女声 · 清澈</option><option>男声 · 低沉</option><option>男女对唱</option>
+            <option>童声</option><option>纯音乐（无人声）</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="length">时长</label>
+          <select id="length">
+            <option value="short">约 1 分钟（短歌）</option>
+            <option value="normal" selected>约 2–3 分钟（整首）</option>
+            <option value="long">约 3–4 分钟（完整）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="title">歌名（留空自动起）</label>
+          <input id="title" placeholder="自动根据灵感命名">
+        </div>
+      </div>
+      <button class="btn btn-main" id="genBtn">✨ 生成歌词与歌曲方案</button>
+      <div class="hint" style="text-align:center;margin-top:9px">当前体验版：本地生成歌词/结构；接入引擎后同一按钮直接出音频</div>
+    </div>
+
+    <!-- 右：结果 -->
+    <div class="card">
+      <div class="section-title"><span class="dot"></span>2. 你的歌</div>
+      <div class="status" id="statusBox"><span class="led"></span><span id="statusText">引擎未配置 · 当前为本地体验模式</span></div>
+      <div class="field">
+        <label for="songTitle">歌名</label>
+        <input id="songTitle" placeholder="点左侧按钮后自动生成" readonly>
+      </div>
+      <div class="field">
+        <label for="prompt">给生成引擎的提示词（可改）</label>
+        <textarea id="prompt" style="min-height:76px;font-size:13px" placeholder="自动生成标准提示词，接入引擎后直接送进模型"></textarea>
+      </div>
+      <div class="field">
+        <label>歌词</label>
+        <div class="lyrics" id="lyrics">写下一句灵感，点「生成歌词与歌曲方案」，这里会出现带 [Verse] / [Chorus] 结构的完整歌词。</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-ghost" id="copyLyrics">复制歌词</button>
+        <button class="btn btn-ghost" id="copyPrompt">复制提示词</button>
+        <button class="btn btn-ghost" id="exportBtn">导出 .txt</button>
+      </div>
+      <div class="player" id="player">
+        <div style="font-size:13px;font-weight:700">🎧 成曲试听</div>
+        <audio id="audio" controls></audio>
+      </div>
+    </div>
+  </div>
+
+  <div class="card songlist">
+    <div class="section-title"><span class="dot"></span>我的作品 <span style="font-size:12px;color:var(--dim);font-weight:400">（保存在本机浏览器）</span></div>
+    <div id="songList"><div class="empty">还没有作品，先写第一首吧 🎶</div></div>
+  </div>
+
+  <div class="steps">
+    <div class="step"><div class="n">STEP 01</div><h4>写一句话</h4><p>把心情、场景或故事告诉我，不需要任何乐理知识。</p></div>
+    <div class="step"><div class="n">STEP 02</div><h4>自动编排</h4><p>生成歌名、曲风提示词、主歌/副歌/桥段结构与完整歌词。</p></div>
+    <div class="step"><div class="n">STEP 03</div><h4>一键成曲</h4><p>接入 ACE-Step 1.5 / YuE2 / Suno 兼容 API 后，直接出带人声的整首歌。</p></div>
+  </div>
+
+  <details>
+    <summary>⚙️ 接入生成引擎（给部署者看）</summary>
+    <p style="font-size:13px;color:var(--muted);margin-top:10px">
+      本站已内置标准 <code>POST /api/generate</code> 接口协议。当前为纯前端体验版，无需 Key 即可写词；
+      接入引擎后，页面会自动切换为「一键出歌」。推荐两条路：
+    </p>
+    <pre>方式 A · 云端 Suno 兼容 API（最快，无需显卡）
+  在 Cloudflare Worker 里配置 SUNO_API_KEY 与 SUNO_BASE_URL，
+  实现 POST /api/generate → 返回 { audioUrl, status }
+
+方式 B · 本机开源引擎（免费、可离线）
+  ACE-Step-1.5：https://github.com/ACE-Music/ACE-Step-1.5
+  ACE-Music-V1-Flash：https://github.com/ACE-Music/ACE-Music-V1-Flash
+  YuE2：https://github.com/multimodal-art-projection/YuE
+  启动本地服务后把 API 地址填进 window.SONG_STUDIO_CONFIG.apiBase
+
+接口约定：
+  POST /api/generate
+  body: { title, prompt, lyrics, style, mood, voice, length }
+  resp: { audioUrl: "https://...mp3", taskId?: "..." }</pre>
+  </details>
+
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · 前端体验版 v1.0</footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,63 @@
+# 一语成歌 · 小白 AI 写歌工作台
+
+一句话生成整首歌：无需乐理、无需装软件，输入灵感即可自动完成歌名、曲风提示词、主歌/副歌/桥段结构与完整歌词；接入生成引擎后，同一按钮直接出带人声的整首音频。
+
+## 当前状态
+
+- **体验版（纯前端）**：歌词、结构、提示词本地即时生成，作品保存在浏览器 localStorage，无需任何 Key。
+- **引擎接口已预留**：`POST /api/generate` + `GET /api/task/:id`，配置后页面自动切换为「一键出歌」。
+
+## 融合的开源方案
+
+| 用途 | 项目 |
+|---|---|
+| 本地整首歌生成（首选） | [ACE-Music/ACE-Step-1.5](https://github.com/ACE-Music/ACE-Step-1.5) |
+| 本地流式极速出歌 | [ACE-Music/ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash) |
+| 可控编曲 / 零样本翻唱 | [multimodal-art-projection/YuE](https://github.com/multimodal-art-projection/YuE) |
+| 云端商业 API 封装 | [gcui-art/suno-api](https://github.com/gcui-art/suno-api) |
+| 人声合成 / 分轨 | [MoonInTheRiver/DiffSinger](https://github.com/MoonInTheRiver/DiffSinger)、[stemdeckapp/stemdeck](https://github.com/stemdeckapp/stemdeck) |
+
+## 本地运行
+
+直接用浏览器打开 `index.html` 即可，或：
+
+```bash
+python3 -m http.server 8080
+# 访问 http://127.0.0.1:8080
+```
+
+## 接入生成引擎
+
+### 方式 A：云端 Suno 兼容 API（最快，无需显卡）
+
+在部署页面前于 `index.html` 的 `<head>` 注入：
+
+```html
+<script>window.SONG_STUDIO_CONFIG = { apiBase: "https://你的-worker.workers.dev" };</script>
+```
+
+Worker 侧实现以下接口（Key 只保存在服务端，切勿写进前端）：
+
+- `POST /api/generate`
+  - 请求：`{ title, prompt, lyrics, style, mood, voice, length }`
+  - 响应：`{ audioUrl: "https://...mp3" }` 或 `{ taskId: "..." }`
+- `GET /api/task/:id`
+  - 响应：`{ status: "pending|done|failed", audioUrl?: "https://...mp3", error?: "..." }`
+
+### 方式 B：本机开源引擎（免费 / 可离线）
+
+1. 按 [ACE-Step-1.5](https://github.com/ACE-Music/ACE-Step-1.5) 或 [ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash) 文档启动本地推理服务（Mac / CUDA / AMD / Intel 均可）。
+2. 用一层轻量 HTTP 服务把模型包装成上面的 `/api/generate` 协议。
+3. 设置 `window.SONG_STUDIO_CONFIG.apiBase` 指向该服务；若从公网访问本机，建议通过 Cloudflare Tunnel 暴露，避免直接暴露端口。
+
+## 部署
+
+静态站，无任何构建步骤。推送到 GitHub 后可直接部署到 Cloudflare Pages（channel A 或 D）：
+
+- 构建命令：留空
+- 输出目录：`.`
+- 目标域名：`mc.1211.cc.cd`（需把该域名的 DNS 托管/解析切到 Cloudflare 后绑定）
+
+## 许可提示
+
+ACE-Step-1.5 与 YuE 的模型权重及生成内容商用边界仍在社区讨论中（见各自仓库 issue），商用前请核对最新许可。
