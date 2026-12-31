@@ -2,12 +2,12 @@
 
 一句话生成整首歌：无需乐理、无需装软件，输入灵感即可自动完成歌名、曲风提示词、主歌/副歌/桥段结构与完整歌词；接入生成引擎后，同一按钮直接出带人声的整首音频。
 
-**v1.1 已内置免费 AI 写词**：浏览器直连 `https://text.pollinations.ai/openai`（免 Key、CORS 开放、实测通过），支持「换一版词」；网络不可用或接口限流时自动回退本地模板，零成本可用。
+**v1.2 已内置免费 AI 写词 + 音频 Worker**：写词浏览器直连 `https://text.pollinations.ai/openai`（免 Key、CORS 开放、实测通过），支持「换一版词」；网络不可用或接口限流时自动回退本地模板。音频 Worker 已部署，填入密钥即可一键出歌。
 
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。
-- **音频引擎接口已预留**：`POST /api/generate` + `GET /api/task/:id`，配置后页面自动切换为「一键出歌」。
+- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `SUNO_API_KEY` 或 `LYRIA_API_KEY` 后自动一键出歌。
 - **关于免费整首音频**：Cloudflare Workers AI 无音乐生成模型；Hugging Face 免费 Space 的匿名 API 受 ZeroGPU 时长/安全校验限制，仅可在网页手动试生成；真正免费稳定出整首歌需本机 GPU（ACE-Step-1.5 / YuE）或付费云端 API。
 
 ## 融合的开源方案
@@ -33,7 +33,7 @@ python3 -m http.server 8080
 
 ### 方式 A：云端 Suno 兼容 API（最快，无需显卡）
 
-在部署页面前于 `index.html` 的 `<head>` 注入：
+页面已默认指向上述 Worker；如需改用自己的 Worker 或本机服务，在 `index.html` 的 `<head>` 注入：
 
 ```html
 <script>window.SONG_STUDIO_CONFIG = { apiBase: "https://你的-worker.workers.dev" };</script>
@@ -41,7 +41,14 @@ python3 -m http.server 8080
 
 也可只覆盖写词接口：`window.SONG_STUDIO_CONFIG = { lyricApi: "https://你的兼容 OpenAI 端点" }`。
 
-Worker 侧实现以下接口（Key 只保存在服务端，切勿写进前端）：
+Worker 源码在 `worker/index.js`、`worker/wrangler.toml`，Key 只保存在服务端 Secrets（切勿写进前端）：
+
+```bash
+cd worker && npx wrangler deploy
+npx wrangler secret put SUNO_API_KEY   # 或 LYRIA_API_KEY
+```
+
+接口协议：
 
 - `POST /api/generate`
   - 请求：`{ title, prompt, lyrics, style, mood, voice, length }`

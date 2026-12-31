@@ -18,7 +18,7 @@
 
   // 后端引擎配置：部署后写入 <script>window.SONG_STUDIO_CONFIG={apiBase:''}</script> 即可自动切换
   const cfg = window.SONG_STUDIO_CONFIG || {};
-  const API_BASE = (cfg.apiBase || '').replace(/\/$/, '');
+  const API_BASE = (cfg.apiBase === undefined ? 'https://song-studio-api.tel9980-fb9.workers.dev' : cfg.apiBase || '').replace(/\/$/, '');
   const LYRIC_API = cfg.lyricApi || 'https://text.pollinations.ai/openai';
   const AI_MODELS = ['openai', 'openai-fast'];
 
@@ -64,7 +64,7 @@
     if (API_BASE) {
       $('modeBadge').textContent = '已接入引擎 · 一键出歌';
       $('statusBox').classList.add('ready');
-      $('statusText').textContent = '引擎已连接 · 生成歌词后可一键出音频';
+      $('statusText').textContent = '免费 AI 写词 + 音频引擎已连接 · 生成歌词后自动出歌';
       $('genBtn').textContent = '✨ 生成整首歌（含歌词 + 音频）';
     } else {
       $('statusBox').classList.add('ready');
@@ -239,10 +239,18 @@
         ? '免费 AI 写词完成 · 接入音频引擎后可一键出歌'
         : '本地模板写词完成 · 接入音频引擎后可一键出歌';
     }
-    try {
-      if (API_BASE) await callEngine(state.current);
-      else toast(source === 'ai' ? 'AI 写词完成 🎶' : '歌词与方案已生成 🎶');
-    } finally {
+    if (API_BASE) {
+      try {
+        await callEngine(state.current);
+      } catch (e) {
+        const msg = String(e.message || e);
+        $('statusText').textContent = /未配置|503/.test(msg)
+          ? '免费 AI 写词完成 · Worker 尚未配置音频密钥'
+          : '歌词已生成 · 音频生成失败：' + msg.slice(0, 80);
+        toast(/未配置|503/.test(msg) ? '歌词已生成；音频引擎待配 Key 🎶' : '音频生成失败：' + msg.slice(0, 60));
+      } finally { btn.disabled = false; }
+    } else {
+      toast(source === 'ai' ? 'AI 写词完成 🎶' : '歌词与方案已生成 🎶');
       btn.disabled = false;
     }
     state.songs.unshift(state.current);
