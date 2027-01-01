@@ -170,7 +170,7 @@ async function run() {
 // 本机走代理，TLS/边缘偶发抖动会中途断掉整轮请求； transient 失败自动重来
 function isTransient(e) {
   const m = String(e && e.message || e);
-  return /fetch failed|ECONNRESET|unrecognized name|Invalid URL|ECONNABORTED|socket disconnected/i.test(m);
+  return /fetch failed|ECONNRESET|unrecognized name|Invalid URL|ECONNABORTED|socket disconnected|Unexpected token|is not valid JSON|JSON/i.test(m);
 }
 // 代理对某些请求会偶发返回 403/400 HTML，重试到拿到 Worker 真实 JSON 响应为止
 async function jsonReq(url, opts, tries = 5) {
