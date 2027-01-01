@@ -133,6 +133,19 @@ async function ttsCacheKey(text, voice, model) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('tts|' + voice + '|' + model + '|' + text));
   return 'tts:' + [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
+/** Workers 里 Buffer 不是可靠全局，用 Uint8Array + btoa/atob 做 base64 */
+function arrayToBase64(arr) {
+  const bytes = new Uint8Array(arr);
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+function base64ToArray(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
 
 /* ---------- 可选 R2 成曲永久归档（配置 AUDIO_BUCKET 绑定后自动启用）---------- */
 async function archiveAudio(env, id, rawUrl, origin) {
@@ -402,7 +415,7 @@ export default {
             h.set('X-Cache', 'HIT');
             h.set('X-Request-Id', requestId);
             h.set('Access-Control-Allow-Origin', '*');
-            return new Response(Buffer.from(hit, 'base64'), { status: 200, headers: h });
+            return new Response(base64ToArray(hit), { status: 200, headers: h });
           }
         } catch { /* 缓存失败则继续正常请求 */ }
       }
@@ -424,8 +437,8 @@ export default {
       }
       if (env.TASKS_KV) {
         try {
-          const buf = Buffer.from(await up.arrayBuffer());
-          if (buf.length > 0) await env.TASKS_KV.put(ck, buf.toString('base64'), { expirationTtl: TTS_CACHE_TTL });
+          const buf = await up.arrayBuffer();
+          if (buf && buf.byteLength > 0) await env.TASKS_KV.put(ck, arrayToBase64(buf), { expirationTtl: TTS_CACHE_TTL });
         } catch { /* 缓存失败不影响试听 */ }
       }
       const h = new Headers();
