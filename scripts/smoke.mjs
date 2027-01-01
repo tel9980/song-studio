@@ -59,7 +59,7 @@ async function run() {
 
   const site = await req(SITE + '/');
   const html = await site.text();
-  ok('站点可访问且为 v1.9', site.status === 200 && html.includes('v1.9'), 'HTTP ' + site.status);
+  ok('站点可访问且为 v1.10', site.status === 200 && html.includes('v1.10'), 'HTTP ' + site.status);
 
   // 写词带 Key 调用 gen.pollinations.ai（使用全新 prompt 避开 KV 缓存）
   const freshPrompt = 'pollinations-key-check-' + Date.now() + ': 写一句关于清晨的歌词';
