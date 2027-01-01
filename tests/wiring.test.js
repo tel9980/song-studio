@@ -74,3 +74,18 @@ describe('v1.17 新功能接线', () => {
     }
   });
 });
+
+describe('v1.19 出歌入口', () => {
+  it('结果区常驻出歌按钮，且脚本里有接线', () => {
+    expect(html).toContain('id="audioBtn"');
+    expect(html).toContain('id="audioRow"');
+    expect(app).toContain("$('audioBtn').addEventListener");
+    expect(app).toContain('ensureCurrentSong');
+    expect(html).toContain('出这首歌（约 10–40 秒）');
+  });
+
+  it('没音频点「用成曲音频」时，提示里直接给「现在就出歌」动作', () => {
+    expect(app).toContain('这首歌还没有成曲音频');
+    expect(app).toContain('现在就出歌');
+  });
+});

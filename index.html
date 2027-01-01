@@ -265,6 +265,9 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
         <button class="btn btn-ghost" id="cancelAudio" aria-label="取消这次出歌" hidden>取消</button>
       </div>
       <div class="hint" id="quotaHint" hidden style="margin:8px 0 2px"></div>
+      <div class="btnrow" id="audioRow" hidden style="margin-top:10px">
+        <button class="btn btn-main" id="audioBtn" aria-label="出这首歌">🎧 出这首歌（约 10–40 秒）</button>
+      </div>
       <div class="field">
         <label for="songTitle">歌名</label>
         <input id="songTitle" aria-label="歌名" placeholder="点左侧按钮后自动生成" readonly>
@@ -449,12 +452,12 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     </p>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.18（AI 写词 + 免费出歌 + 一键示例 + 本机音频缓存 + 歌词 MV + 分享）</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.19（AI 写词 + 免费出歌 + 一键示例 + 本机音频缓存 + 歌词 MV + 分享）</footer>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="lib/song-utils.js?v=20270101145410"></script>
-<script src="app.js?v=20270101145410"></script>
+<script src="lib/song-utils.js?v=20270101150309"></script>
+<script src="app.js?v=20270101150309"></script>
 <!-- vendor/ccapture.umd.min.js 改为点「导出 MP4」时按需加载（见 app.js loadCcapture），首屏不再下载 114KB -->
 </body>
 </html>

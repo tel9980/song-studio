@@ -449,6 +449,42 @@
   function syncNextSteps() {
     const btn = $('nextSteps').querySelector('[data-go="player"]');
     if (btn) btn.hidden = !(state.current && state.current.audioUrl);
+    // 有歌词、还没有成曲音频时，把「出这首歌」摆在最显眼的位置：
+    // 之前只有写词完成那一瞬间的 toast 能点出歌，toast 一消失就没有入口了
+    const ab = $('audioBtn'), row = $('audioRow');
+    const hasLyrics = !!($('lyrics').value || '').trim();
+    const hasAudio = !!(state.current && state.current.audioUrl);
+    // 有音频时按钮变成「重新出歌」：临时链接过期、或想换一版唱法时还有入口
+    if (ab) {
+      ab.hidden = !hasLyrics;
+      ab.textContent = hasAudio ? '🎧 重新出歌' : '🎧 出这首歌（约 10–40 秒）';
+      ab.setAttribute('aria-label', hasAudio ? '重新出歌' : '出这首歌');
+    }
+    if (row) row.hidden = !hasLyrics;
+  }
+
+  /* 用户可能只手动敲了歌词、没点过「生成」：这时 state.current 还是空的。
+     出歌需要 title/prompt/lyrics 等字段，这里按当前表单补一个最小歌曲对象。 */
+  function ensureCurrentSong() {
+    if (state.current) return state.current;
+    const lyrics = ($('lyrics').value || '').trim();
+    if (!lyrics) return null;
+    const idea = $('idea').value.trim();
+    const styles = state.styles.size ? [...state.styles] : ['华语流行'];
+    const mood = $('mood').value, voice = $('voice').value, length = $('length').value;
+    const title = ($('songTitle').value || '').trim() || makeTitle(idea || lyrics.slice(0, 12), Date.now());
+    const song = {
+      id: Date.now(), title, idea, styles, mood, voice, length, lyrics,
+      prompt: ($('prompt').value || '').trim() || buildPrompt(title, idea, styles, mood, voice, length),
+      source: 'manual', createdAt: new Date().toLocaleString('zh-CN')
+    };
+    $('songTitle').value = title;
+    state.current = song;
+    state.songs.unshift(song);
+    saveSongs(); renderSongs();
+    $('nextSteps').hidden = false;
+    syncNextSteps();
+    return song;
   }
 
   /* ---------- 初始化 ---------- */
@@ -484,6 +520,11 @@
 
     $('genBtn').addEventListener('click', () => generate(false));
     $('regenBtn').addEventListener('click', () => generate(true));
+    $('audioBtn').addEventListener('click', () => {
+      const song = ensureCurrentSong();
+      if (!song) return toast('先写一点歌词，再点「出这首歌」');
+      runEngine(song, 0);
+    });
     $('retryAi').addEventListener('click', () => { $('lyricMode').value = 'ai'; generate(true); });
     $('copyLyrics').addEventListener('click', () => copy($('lyrics').value, '歌词已复制'));
     $('copyPrompt').addEventListener('click', () => copy($('prompt').value, '提示词已复制'));
@@ -590,6 +631,7 @@
         lastLyricSig = sig;
         mvRefreshTimeline(); drawMv(0);
         renderTlEditor();
+        syncNextSteps();
       }, 250);
     });
     $('length').addEventListener('change', () => { if (!mv.playing) { mvRefreshTimeline(); renderTlEditor(); drawMv(0); } });
@@ -622,6 +664,7 @@
       applyDraft(draft);
       applyMvRatio();
       mvRefreshTimeline(); renderTlEditor(); drawMv(0);
+      syncNextSteps();
       toast('已恢复上次未完成的草稿');
     }
     let draftTimer = 0;
@@ -1043,6 +1086,8 @@
     const signal = engineCtl.signal;
     const cancel = $('cancelAudio');
     cancel.hidden = false;
+    const genBtn = $('audioBtn');
+    if (genBtn) genBtn.disabled = true; // 出歌中别让人重复点，额度只扣一次
     const t0 = Date.now();
     let genOk = false, genProvider = '', genErr = '';
     let polling = false;
@@ -1095,6 +1140,7 @@
     } finally {
       clearInterval(tickTimer);
       cancel.hidden = true;
+      if (genBtn) genBtn.disabled = false;
       engineCtl = null;
       report('generate', { provider: genProvider, ok: genOk, ms: Date.now() - t0, error: genErr });
     }
@@ -1976,7 +2022,16 @@
 
     $('mvUseSong').addEventListener('click', async () => {
       const url = await songAudioUrl(state.current);
-      if (!url) return toast('还没有成曲音频：写好词自动出歌后这里就能用，也可以选本机音频');
+      if (!url) {
+        const cur = state.current;
+        if (cur && ($('lyrics').value || '').trim()) {
+          return toast('这首歌还没有成曲音频 —— 点右边按钮出歌（约 10–40 秒）', {
+            label: '🎧 现在就出歌',
+            fn: () => runEngine(cur, 0)
+          });
+        }
+        return toast('还没有成曲音频：先在上面写好歌词（或点「📁 选本机音频」选一首本地音频）');
+      }
       setMvCrossOrigin(a, url);
       a.src = url; a.load(); mvRefreshTimeline();
       mvAudioFor = state.current && state.current.id;
