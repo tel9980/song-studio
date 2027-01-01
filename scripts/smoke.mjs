@@ -51,7 +51,25 @@ async function main() {
 
   const site = await fetch(SITE + '/');
   const html = await site.text();
-  ok('站点可访问且为 v1.7', site.status === 200 && html.includes('v1.7'), 'HTTP ' + site.status);
+  ok('站点可访问且为 v1.8', site.status === 200 && html.includes('v1.8'), 'HTTP ' + site.status);
+
+  // 写词带 Key 调用 gen.pollinations.ai（使用全新 prompt 避开 KV 缓存）
+  const freshPrompt = 'pollinations-key-check-' + Date.now() + ': 写一句关于清晨的歌词';
+  const lf = await fetch(BASE + '/api/lyrics', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: freshPrompt })
+  });
+  const lfj = await lf.json().catch(() => ({}));
+  ok('写词走带 Key 的 gen.pollinations.ai', lf.ok && typeof lfj.text === 'string' && lfj.text.length >= 20,
+    'HTTP ' + lf.status + ' ' + JSON.stringify(lfj).slice(0, 160));
+
+  // TTS 语音试听
+  const tts = await fetch(BASE + '/api/tts', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Hello world，这是一段语音试听。', voice: 'nova' })
+  });
+  const ttsBuf = Buffer.from(await tts.arrayBuffer());
+  ok('TTS 语音试听返回 MP3', tts.ok && /audio\//i.test(tts.headers.get('content-type') || '') && ttsBuf.length > 1000,
+    'HTTP ' + tts.status + ' ' + tts.headers.get('content-type') + ' ' + ttsBuf.length + 'B');
 
   // 写词缓存：同一 prompt 两次请求，第二次应命中 KV（上游限流时跳过，不算失败）
   const lp = 'smoke-cache-check-20270101: 写一句关于雨夜的歌词';
