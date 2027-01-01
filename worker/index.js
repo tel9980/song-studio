@@ -529,7 +529,9 @@ async function aceSubmit(env, body, opts) {
   const lyrics = instrumental ? '' : cleanLyricsForAce(body.lyrics);
   const lang = !lyrics ? 'unknown' : /[\u4e00-\u9fff]/.test(lyrics) ? 'zh' : 'en';
   const data = [aceCaption(body), lyrics, instrumental, aceDuration(body.length), 0, '', '', lang, false, 8, -1];
-  const auth = { 'X-HF-Authorization': 'Bearer ' + env.HF_TOKEN };
+  // 这个 Space 公开可用：带 token 时按该 HF 账号的 GPU 配额计，配额用尽会直接回 error。
+  // opts.anon 走匿名提交，作为 token 配额用尽时的兜底。
+  const auth = (opts && opts.anon) ? {} : { 'X-HF-Authorization': 'Bearer ' + env.HF_TOKEN };
 
   let lastErr = '';
   const spaces = aceSpaces(env);
@@ -547,7 +549,7 @@ async function aceSubmit(env, body, opts) {
         let eventId = '';
         try { eventId = JSON.parse(text).event_id || ''; } catch { /* 下面报错 */ }
         if (!eventId) { lastErr = 'ACE 未返回 event_id: ' + text.slice(0, 200); if (i < tries - 1) { await sleep(1000 * (i + 1)); continue; } break; }
-        return { eventId, space, callBase, auth };
+        return { eventId, space, callBase, auth, anon: !!(opts && opts.anon) };
       } catch (e) {
         lastErr = String(e && e.message || e);
         if (i < tries - 1) await sleep(1000 * (i + 1));
@@ -560,7 +562,7 @@ async function aceSubmit(env, body, opts) {
 /** 读一次 SSE 事件流；已完成返回音频地址，仍在排队/生成返回 null（由 /api/task/:id 下次继续读） */
 async function acePoll(env, task) {
   const callBase = (task.space || ACE_SPACE(env)) + '/gradio_api/call/generate';
-  const auth = { 'X-HF-Authorization': 'Bearer ' + env.HF_TOKEN };
+  const auth = task.anon ? {} : { 'X-HF-Authorization': 'Bearer ' + env.HF_TOKEN };
   let rr;
   try {
     rr = await fetch(`${callBase}/${encodeURIComponent(task.eventId)}`, {
@@ -586,7 +588,7 @@ async function acePoll(env, task) {
         const lines = block.split(/\n/);
         const ev = (lines.find(l => l.startsWith('event:')) || '').slice(6).trim();
         const payload = lines.filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('\n');
-        if (ev === 'error') throw new Error('ACE 上游报错（免费 GPU 可能被占用或配额用尽），稍后再试');
+        if (ev === 'error') throw new Error('ACE 上游报错：' + (payload ? payload.slice(0, 300) : '免费 GPU 可能被占用或配额用尽，稍后再试'));
         if (ev === 'complete' && payload) {
           let arr;
           try { arr = JSON.parse(payload); } catch { throw new Error('ACE 返回解析失败: ' + payload.slice(0, 200)); }
@@ -717,7 +719,7 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.19+20270101150659',
+        version: '1.19+20270101151623',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
@@ -975,7 +977,7 @@ export default {
           // 异步：只提交排队拿 event_id，结果由 /api/task/:id 轮询，避免 Worker 长请求超时
           const sub = await aceSubmit(env, body);
           await taskSet(env, taskId, {
-            ...meta, status: 'running', provider: 'ace', eventId: sub.eventId, space: sub.space,
+            ...meta, status: 'running', provider: 'ace', eventId: sub.eventId, space: sub.space, anon: !!sub.anon,
             // 存一份出歌参数：上游偶发出错时自动重提，不用用户重新点一次
             req: { title: body.title, prompt: body.prompt, lyrics: body.lyrics, style: body.style, mood: body.mood, voice: body.voice, length: body.length }
           });
@@ -1027,10 +1029,12 @@ export default {
           // 免费 GPU 偶发被占用：自动重新排队提交一次，用户不用重新点
           if (aceRetryable(e) && (t.aceRetries || 0) < 1 && t.req) {
             try {
-              const sub = await aceSubmit(env, t.req);
+              // 首次带 token 提交；上游报错多半是该 HF 账号的 GPU 配额用尽，重试改走匿名
+              const sub = await aceSubmit(env, t.req, { anon: true });
               t.aceRetries = 1;
               t.eventId = sub.eventId;
               t.space = sub.space;
+              t.anon = true;
               t.status = 'running';
               await taskSet(env, id, t);
               return json(taskOut(t));
