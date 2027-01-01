@@ -5,3 +5,8 @@ compatibility_date = "2025-01-01"
 [[kv_namespaces]]
 binding = "TASKS_KV"
 id = "c82d4a58e0d249bf8e88427d9238f579"
+
+# 可选：在 Cloudflare 控制台开通 R2 并创建 song-studio-audio 桶后，取消下面注释即可启用成曲永久归档
+# [[r2_buckets]]
+# binding = "AUDIO_BUCKET"
+# bucket_name = "song-studio-audio"

@@ -10,6 +10,8 @@
 
 **v1.6（稳定 / 安全版）**：免费 ACE 出歌改为异步 202 + `/api/task/:id` 轮询，不再扛 110 秒同步长请求；新增按 IP 的日次数上限（出歌 12 次/天、写词 40 次/天）与可选 `ACCESS_TOKEN`；`/api/audio` 白名单扩展到 Suno/Lyria 并校验音频类型；出歌失败在页面透出真实原因并给「重试出歌」；短歌按 1 分钟结构写词并清理舞台说明、把歌名/BPM 传进引擎；载入旧作品回填曲风/情绪/演唱/篇幅；新增「下载音频到本机」；MV 支持逐句手动微调字幕起止秒数、录制进度条与随时停止、分镜按歌词缓存；前端构建戳自动注入 `index.html` / `sw.js`，附 `deploy.sh` 一键发布与 `scripts/smoke.mjs` 冒烟测试。
 
+**v1.7（体验与运维版）**：草稿自动保存（刷新不丢灵感/歌词）、取消出歌同步写 `POST /api/task/:id/cancel` 停止轮询并说明远端任务边界、`/api/lyrics` 按 prompt hash 缓存 24h 减少 429、MV 支持 16:9 / 9:16 竖屏切换与自动折行、Canvas 背景/字宽缓存降低录制掉帧、歌词金句分享图与一键复制社媒文案、可选 R2 成曲永久归档、发布回滚脚本 `scripts/rollback.sh` 与无头浏览器 UI 冒烟测试。
+
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。
@@ -55,7 +57,7 @@ Worker 源码在 `worker/index.js`、`worker/wrangler.toml`，Key 只保存在�
 cd worker && npx wrangler deploy
 npx wrangler secret put SUNO_API_KEY   # 或 LYRIA_API_KEY
 npx wrangler secret put HF_TOKEN       # 免费 ACE-Step（HF fine-grained token，仅勾 Inference）
-npx wrangler secret put ACCESS_TOKEN   # 可选：前端注入 window.SONG_STUDIO_CONFIG.authToken，防陌生人刷免费额度
+npx wrangler secret put ACCESS_TOKEN   # 可选：前端注入 window.SONG_STUDIO_CONFIG.token，防陌生人刷免费额度
 ```
 
 接口协议：
@@ -67,12 +69,15 @@ npx wrangler secret put ACCESS_TOKEN   # 可选：前端注入 window.SONG_STUDI
 - `GET /api/task/:id`
   - 响应：`{ status: "queued|running|succeeded|failed", audioUrl?: "https://...mp3", error?: "..." }`
   - 任务表优先存 KV（binding `TASKS_KV`，见 `worker/wrangler.toml`），没配 KV 时自动退回 isolate 内存 Map
+- `POST /api/task/:id/cancel`：把任务标为 `cancelled` 并停止轮询（ACE 远端已提交任务可能仍会跑完，结果不再保存）
+- `GET /api/file/:key`：读取 R2 永久归档音频（需在 Cloudflare 控制台开通 R2、创建 `song-studio-audio` 桶并取消 `worker/wrangler.toml` 里 `[[r2_buckets]]` 注释；未启用时出歌仍走临时代理链接，可在页面点「下载音频到本机」保存）
 - 限流：按 IP 每日 `generate` 12 次、`lyrics` 40 次，响应带 `X-RateLimit-*` 与 `Retry-After`
 - `POST /api/lyrics`
   - 请求：`{ prompt }` → 响应 `{ text, model }`（失败时 502，前端会自动退回本地模板）
+  - 相同 prompt 的写词结果按 SHA-256 缓存 24h（KV），命中返回 `X-Cache: HIT`
   - 同一出口被 Polinations 限流（402/429）时直接快速返回，不再换模型重试
 - `GET /api/health`
-  - 响应：`{ ok, service, version, suno, lyria, ace, kv, auth, limits, note }`，前端据此决定「出歌已就绪 / 出歌待配 Key」的显示
+  - 响应：`{ ok, service, version, suno, lyria, ace, kv, r2, auth, limits, note }`，前端据此决定「出歌已就绪 / 出歌待配 Key」的显示
 
 ### 方式 B：本机开源引擎（免费 / 可离线）
 
@@ -95,6 +100,7 @@ npx wrangler secret put ACCESS_TOKEN   # 可选：前端注入 window.SONG_STUDI
 ```bash
 ./deploy.sh                 # 常规检查，不消耗 HF 出歌额度
 node scripts/smoke.mjs --generate   # 可选：真实跑一次完整异步出歌（会消耗 1 次日额度）
+node scripts/rollback.sh            # 一键回滚到上一个 Pages / Worker 版本
 ```
 
 ## 许可提示

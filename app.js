@@ -1,4 +1,4 @@
-/* 一语成歌 · 前端逻辑 v1.6（零依赖） */
+/* 一语成歌 · 前端逻辑 v1.7（零依赖） */
 (function () {
   'use strict';
 
@@ -31,6 +31,38 @@
   }
   function saveSongs() {
     try { localStorage.setItem('song_studio_songs', JSON.stringify(state.songs.slice(0, 30))); } catch {}
+  }
+  const DRAFT_KEY = 'song_studio_draft';
+  function loadDraft() { try { return JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null'); } catch { return null; } }
+  function saveDraft() {
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({
+        idea: $('idea').value, title: $('title').value, songTitle: $('songTitle').value,
+        styles: [...state.styles], mood: $('mood').value, voice: $('voice').value,
+        length: $('length').value, lyricMode: $('lyricMode').value,
+        lyrics: $('lyrics').value, prompt: $('prompt').value,
+        mvStyle: $('mvStyle').value, mvRatio: $('mvRatio') ? $('mvRatio').value : '16:9',
+        ts: Date.now()
+      }));
+    } catch { /* 空间满则忽略 */ }
+  }
+  function applyDraft(d) {
+    if (!d) return;
+    if (typeof d.idea === 'string') $('idea').value = d.idea;
+    if (typeof d.title === 'string') $('title').value = d.title;
+    if (typeof d.songTitle === 'string') $('songTitle').value = d.songTitle;
+    if (Array.isArray(d.styles) && d.styles.length) {
+      state.styles = new Set(d.styles);
+      $('styles').querySelectorAll('.chip').forEach(el => el.classList.toggle('on', state.styles.has(el.dataset.s)));
+    }
+    if (d.mood && [...$('mood').options].some(o => o.value === d.mood)) $('mood').value = d.mood;
+    if (d.voice && [...$('voice').options].some(o => o.value === d.voice)) $('voice').value = d.voice;
+    if (d.length && [...$('length').options].some(o => o.value === d.length)) $('length').value = d.length;
+    if (d.lyricMode && [...$('lyricMode').options].some(o => o.value === d.lyricMode)) $('lyricMode').value = d.lyricMode;
+    if (typeof d.lyrics === 'string') $('lyrics').value = d.lyrics;
+    if (typeof d.prompt === 'string') $('prompt').value = d.prompt;
+    if (d.mvStyle && [...$('mvStyle').options].some(o => o.value === d.mvStyle)) $('mvStyle').value = d.mvStyle;
+    if ($('mvRatio') && ['16:9', '9:16'].includes(d.mvRatio)) $('mvRatio').value = d.mvRatio;
   }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 
@@ -155,7 +187,14 @@
     $('copyLyrics').addEventListener('click', () => copy($('lyrics').value, '歌词已复制'));
     $('copyPrompt').addEventListener('click', () => copy($('prompt').value, '提示词已复制'));
     $('exportBtn').addEventListener('click', exportTxt);
-    $('cancelAudio').addEventListener('click', () => { if (engineCtl) engineCtl.abort(); });
+    $('cancelAudio').addEventListener('click', () => {
+      if (engineCtl) engineCtl.abort();
+      const id = state.lastTaskId;
+      if (id && API_BASE) {
+        state.lastTaskId = null;
+        fetch(`${API_BASE}/api/task/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: apiHeaders() }).catch(() => {});
+      }
+    });
 
     $('nextSteps').addEventListener('click', e => {
       const b = e.target.closest('[data-go]'); if (!b) return;
@@ -163,6 +202,8 @@
       if (go === 'player') { $('player').classList.add('show'); $('player').scrollIntoView({ behavior: 'smooth', block: 'center' }); }
       else if (go === 'mv') { const el = document.querySelector('.mv'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
       else if (go === 'srt') downloadSrt();
+      else if (go === 'shareCard') makeShareCard();
+      else if (go === 'shareCopy') shareCopyText();
     });
 
     // 歌词可以直接改：改完 MV 时间轴跟着变
@@ -188,6 +229,18 @@
     initMv();
     renderSongs();
     if (state.songs.length) loadSong(state.songs[0], true);
+    const draft = loadDraft();
+    if (draft && draft.ts) {
+      applyDraft(draft);
+      applyMvRatio();
+      mvRefreshTimeline(); renderTlEditor(); drawMv(0);
+      toast('已恢复上次未完成的草稿');
+    }
+    let draftTimer = 0;
+    const queueDraft = () => { clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); };
+    ['idea', 'title', 'songTitle', 'mood', 'voice', 'length', 'lyricMode', 'lyrics', 'prompt', 'mvStyle', 'mvRatio']
+      .forEach(id => { const el = $(id); if (el) { el.addEventListener('input', queueDraft); el.addEventListener('change', queueDraft); } });
+    $('styles').addEventListener('click', queueDraft);
     checkHealth();
     $('downloadAudio').addEventListener('click', downloadAudio);
     $('useSongMv').addEventListener('click', () => {
@@ -421,7 +474,7 @@
     const msg = String(e && e.message || e);
     if (e && e.name === 'AbortError') {
       $('statusText').textContent = '已停止出歌 · 歌词还在，可以继续做 MV';
-      toast('已取消出歌');
+      toast('已停止等待（远端任务可能仍在生成，结果不再保存）');
     } else if (/未配置|503/.test(msg)) {
       state.engineReady = false; setNeedKey();
       toast('出歌要先配一次密钥（页面底部有步骤）');
@@ -462,12 +515,14 @@
       const data = await res.json();
       let url = data.audioUrl || data.url;
       if (!url && data.taskId) {
+        state.lastTaskId = data.taskId;
         polling = true;
         for (let i = 0; i < 90; i++) {
           await sleepAbort(3000, signal);
           const q = await fetch(`${API_BASE}/api/task/${encodeURIComponent(data.taskId)}`, { signal });
           const j = await q.json().catch(() => ({}));
           if (j.status === 'succeeded' && (j.audioUrl || j.url)) { url = j.audioUrl || j.url; break; }
+          if (j.status === 'cancelled') throw Object.assign(new Error('已取消'), { name: 'AbortError' });
           if (j.status === 'failed') throw new Error(j.error || '引擎返回失败');
           $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（${j.status === 'queued' ? '排队中' : '生成中'}，免费引擎通常 10–40 秒）`;
         }
@@ -583,6 +638,7 @@
     mvRefreshTimeline(); drawMv(0);
     renderTlEditor();
     $('storyboard').innerHTML = '<div class="empty">歌词已更新，点「生成 MV 分镜脚本」🎬</div>';
+    if (!silent) saveDraft();
     if (s.audioUrl) {
       $('audio').src = s.audioUrl;
       $('player').classList.add('show');
@@ -744,34 +800,74 @@
     return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(r).padStart(3, '0')}`;
   }
 
+  // 背景与字符宽度缓存：30fps 录制时避免每帧重建渐变和 measureText
+  let mvPaintCache = null, mvWidthCache = new Map();
+  function mvPaint(W, H) {
+    if (mvPaintCache && mvPaintCache.W === W && mvPaintCache.H === H) return mvPaintCache;
+    const bg = document.createElement('canvas'); bg.width = W; bg.height = H;
+    const bc = bg.getContext('2d');
+    const g = bc.createLinearGradient(0, 0, W, H);
+    g.addColorStop(0, '#0b0d17'); g.addColorStop(1, '#191d3a');
+    bc.fillStyle = g; bc.fillRect(0, 0, W, H);
+    const glow = (r, c0, c1) => {
+      const s = document.createElement('canvas'); s.width = s.height = r * 2;
+      const sc = s.getContext('2d');
+      const rg = sc.createRadialGradient(r, r, 0, r, r, r);
+      rg.addColorStop(0, c0); rg.addColorStop(1, c1);
+      sc.fillStyle = rg; sc.fillRect(0, 0, r * 2, r * 2);
+      return s;
+    };
+    mvPaintCache = {
+      W, H, bg,
+      glow1: glow(Math.round(Math.min(W, H) * 0.5), 'rgba(139,92,246,.38)', 'rgba(139,92,246,0)'),
+      glow2: glow(Math.round(Math.min(W, H) * 0.4), 'rgba(236,72,153,.22)', 'rgba(236,72,153,0)')
+    };
+    mvWidthCache.clear();
+    return mvPaintCache;
+  }
+  function charWidths(ctx, fs, text) {
+    const key = fs + '|' + text;
+    let w = mvWidthCache.get(key);
+    if (w) return w;
+    ctx.font = `800 ${fs}px "PingFang SC","Microsoft YaHei",sans-serif`;
+    w = Array.from(text).map(ch => ctx.measureText(ch).width);
+    if (mvWidthCache.size > 400) mvWidthCache.clear();
+    mvWidthCache.set(key, w);
+    return w;
+  }
+  function applyMvRatio() {
+    const c = $('mvCanvas'); if (!c) return;
+    const vertical = $('mvRatio') && $('mvRatio').value === '9:16';
+    c.width = vertical ? 720 : 1280;
+    c.height = vertical ? 1280 : 720;
+    c.classList.toggle('ratio-9-16', vertical);
+    mvPaintCache = null; mvWidthCache.clear();
+    drawMv(0);
+  }
   function drawMv(t) {
     const c = $('mvCanvas'); if (!c) return;
     const ctx = c.getContext('2d'); const W = c.width, H = c.height;
+    const V = H > W; // 9:16 竖屏
+    const P = mvPaint(W, H);
     ctx.clearRect(0, 0, W, H);
-    const g = ctx.createLinearGradient(0, 0, W, H);
-    g.addColorStop(0, '#0b0d17'); g.addColorStop(1, '#191d3a');
-    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(P.bg, 0, 0);
+    const ox = W / 2 + Math.sin(t * 0.33) * (V ? 110 : 280), oy = H * 0.42 + Math.cos(t * 0.27) * 90;
+    ctx.drawImage(P.glow1, ox - P.glow1.width / 2, oy - P.glow1.height / 2);
+    const ox2 = W * 0.78 - Math.sin(t * 0.21) * (V ? 80 : 200), oy2 = H * 0.66;
+    ctx.drawImage(P.glow2, ox2 - P.glow2.width / 2, oy2 - P.glow2.height / 2);
 
-    const ox = W / 2 + Math.sin(t * 0.33) * 280, oy = H * 0.42 + Math.cos(t * 0.27) * 90;
-    const rg = ctx.createRadialGradient(ox, oy, 0, ox, oy, 380);
-    rg.addColorStop(0, 'rgba(139,92,246,.38)'); rg.addColorStop(1, 'rgba(139,92,246,0)');
-    ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
-    const ox2 = W * 0.78 - Math.sin(t * 0.21) * 200, oy2 = H * 0.66;
-    const rg2 = ctx.createRadialGradient(ox2, oy2, 0, ox2, oy2, 300);
-    rg2.addColorStop(0, 'rgba(236,72,153,.22)'); rg2.addColorStop(1, 'rgba(236,72,153,0)');
-    ctx.fillStyle = rg2; ctx.fillRect(0, 0, W, H);
-
+    const pad = V ? 44 : 42;
     const title = $('songTitle').value || '未命名';
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.font = '600 26px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.font = `600 ${V ? 28 : 26}px "PingFang SC","Microsoft YaHei",sans-serif`;
     ctx.fillStyle = 'rgba(196,181,253,.55)';
-    ctx.fillText('♪ ' + title, W / 2, 56);
+    ctx.fillText('♪ ' + title, W / 2, V ? 72 : 56);
 
     const tl = mv.timeline;
     if (!tl.length) {
-      ctx.font = '600 34px "PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.font = `600 ${V ? 30 : 34}px "PingFang SC","Microsoft YaHei",sans-serif`;
       ctx.fillStyle = 'rgba(226,232,255,.45)';
-      ctx.fillText('先写好歌词，歌词会在播放时逐字点亮', W / 2, H / 2);
+      ctx.fillText(V ? '先写好歌词\n歌词会逐字点亮' : '先写好歌词，歌词会在播放时逐字点亮', W / 2, H / 2);
       return;
     }
     let idx = tl.findIndex(s => t >= s.start && t < s.end);
@@ -779,40 +875,56 @@
     const seg = tl[idx];
 
     ctx.textAlign = 'left';
-    ctx.font = '600 22px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.font = `600 ${V ? 24 : 22}px "PingFang SC","Microsoft YaHei",sans-serif`;
     ctx.fillStyle = 'rgba(34,211,238,.75)';
-    ctx.fillText(seg.section || '', 42, 44);
+    ctx.fillText(seg.section || '', pad, V ? 120 : 44);
 
     const chars = Array.from(seg.text);
-    const fs = Math.max(34, Math.min(64, Math.floor(1120 / Math.max(6, chars.length))));
-    ctx.font = `800 ${fs}px "PingFang SC","Microsoft YaHei",sans-serif`;
-    const widths = chars.map(ch => ctx.measureText(ch).width);
-    const total = widths.reduce((a, b) => a + b, 0);
+    const maxW = W - pad * 2;
+    let fs = Math.max(V ? 34 : 34, Math.min(64, Math.floor(maxW / Math.max(6, chars.length))));
+    let widths = charWidths(ctx, fs, seg.text);
+    // 竖屏单句过长时自动折行（最多 3 行）
+    let lines = [{ chars, widths }];
+    if (V && widths.reduce((a, b) => a + b, 0) > maxW) {
+      fs = Math.max(36, Math.min(56, Math.floor(maxW / 12)));
+      widths = charWidths(ctx, fs, seg.text);
+      lines = [];
+      let cur = [], cw = [], sum = 0;
+      chars.forEach((ch, i) => {
+        if (sum + widths[i] > maxW && cur.length) { lines.push({ chars: cur, widths: cw }); cur = []; cw = []; sum = 0; }
+        cur.push(ch); cw.push(widths[i]); sum += widths[i];
+      });
+      if (cur.length) lines.push({ chars: cur, widths: cw });
+      lines = lines.slice(0, 3);
+    }
     const p = Math.min(1, Math.max(0, (t - seg.start) / Math.max(0.1, seg.end - seg.start)));
     const active = Math.floor(p * chars.length);
-    let x = (W - total) / 2;
-    const y = H / 2;
-    chars.forEach((ch, i) => {
-      if (i < active) {
-        ctx.shadowColor = 'rgba(236,72,153,.55)'; ctx.shadowBlur = 18;
-        ctx.fillStyle = '#fff';
-      } else {
-        ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(226,232,255,.32)';
-      }
-      ctx.fillText(ch, x, y);
-      x += widths[i];
+    const lineH = fs * 1.45;
+    const startY = H / 2 - (lines.length - 1) * lineH / 2;
+    ctx.font = `800 ${fs}px "PingFang SC","Microsoft YaHei",sans-serif`;
+    let ci = 0;
+    lines.forEach((ln, li) => {
+      let x = (W - ln.widths.reduce((a, b) => a + b, 0)) / 2;
+      const y = startY + li * lineH;
+      ln.chars.forEach((ch, i) => {
+        const hit = ci < active;
+        if (hit) { ctx.shadowColor = 'rgba(236,72,153,.55)'; ctx.shadowBlur = 18; ctx.fillStyle = '#fff'; }
+        else { ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(226,232,255,.32)'; }
+        ctx.fillText(ch, x, y);
+        x += ln.widths[i]; ci++;
+      });
     });
     ctx.shadowBlur = 0;
 
     const next = tl[idx + 1];
     if (next) {
       ctx.textAlign = 'center';
-      ctx.font = '600 26px "PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.font = `600 ${V ? 24 : 26}px "PingFang SC","Microsoft YaHei",sans-serif`;
       ctx.fillStyle = 'rgba(226,232,255,.30)';
-      ctx.fillText(next.text, W / 2, H / 2 + fs * 0.95 + 44);
+      ctx.fillText(next.text.slice(0, V ? 22 : 40), W / 2, Math.min(H - 120, startY + (lines.length - 1) * lineH + lineH + 34));
     }
 
-    const bw = W * 0.72, bx = (W - bw) / 2, by = H - 64;
+    const bw = W * 0.76, bx = (W - bw) / 2, by = H - (V ? 96 : 64);
     ctx.fillStyle = 'rgba(255,255,255,.10)'; ctx.fillRect(bx, by, bw, 4);
     const prog = Math.min(1, Math.max(0, t / mvDuration()));
     const pg = ctx.createLinearGradient(bx, 0, bx + bw, 0);
@@ -967,6 +1079,59 @@
     copy(mv.story.map((s, i) => `${i + 1}. ${s.text}\n画面：${s.scene}\n即梦提示词：${s.prompt}`).join('\n\n'), '分镜脚本已复制');
   }
 
+  /* ---------- 歌词金句分享图 + 社媒文案 ---------- */
+  function bestLines() {
+    const lines = parseLyrics($('lyrics').value);
+    const chorus = lines.filter(l => /Chorus|副歌/i.test(l.section || ''));
+    const pool = (chorus.length >= 2 ? chorus : lines).map(l => l.text).filter(Boolean);
+    return pool.slice(0, 3);
+  }
+  function makeShareCard() {
+    const title = $('songTitle').value || state.current?.title || '未命名';
+    const lines = bestLines();
+    if (!lines.length) return toast('先写好歌词再生成分享图');
+    const c = document.createElement('canvas'); c.width = 1080; c.height = 1350;
+    const ctx = c.getContext('2d');
+    const g = ctx.createLinearGradient(0, 0, 1080, 1350);
+    g.addColorStop(0, '#0b0d17'); g.addColorStop(1, '#191d3a');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 1080, 1350);
+    const rg = ctx.createRadialGradient(540, 520, 0, 540, 520, 520);
+    rg.addColorStop(0, 'rgba(139,92,246,.40)'); rg.addColorStop(1, 'rgba(139,92,246,0)');
+    ctx.fillStyle = rg; ctx.fillRect(0, 0, 1080, 1350);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(196,181,253,.65)'; ctx.font = '600 30px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('♪ 一语成歌 · 一句话写成一首歌', 540, 120);
+    ctx.fillStyle = '#fff'; ctx.font = '800 72px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('《' + title.slice(0, 14) + '》', 540, 260);
+    ctx.fillStyle = 'rgba(226,232,255,.92)'; ctx.font = '600 52px "PingFang SC","Microsoft YaHei",sans-serif';
+    lines.forEach((ln, i) => ctx.fillText(ln.slice(0, 20), 540, 480 + i * 120));
+    ctx.fillStyle = 'rgba(34,211,238,.65)'; ctx.font = '500 28px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText((state.current?.styles || []).join(' / ') || '华语流行', 540, 1050);
+    ctx.fillStyle = 'rgba(226,232,255,.45)'; ctx.font = '500 26px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('mc.1211.cc.cd · 免费 AI 写歌 / 歌词 MV', 540, 1230);
+    c.toBlob(blob => {
+      if (!blob) return toast('分享图生成失败');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = title.replace(/[\\/:*?"<>|]/g, '') + '_分享图.png'; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 8000);
+      toast('分享图已下载，可直接发朋友圈 / 小红书 🖼');
+    }, 'image/png');
+  }
+  function shareCopyText() {
+    const title = $('songTitle').value || state.current?.title || '未命名';
+    const lines = bestLines();
+    const text = [
+      `刚刚用一句话写了一首歌《${title}》🎶`,
+      '',
+      ...lines.map(l => '「' + l + '」'),
+      '',
+      '不用懂乐理，输入灵感就能自动写词、出带人声的整首歌，还能做逐字点亮的歌词 MV。',
+      '免费试一下：https://mc.1211.cc.cd',
+      '#AI写歌 #一语成歌 #歌词MV'
+    ].join('\n');
+    copy(text, '发文文案已复制，可直接粘到微头条 / 小红书');
+  }
+
   const SB_KEY = 'song_studio_storyboard';
   function loadSbCache() { try { return JSON.parse(localStorage.getItem(SB_KEY) || '{}'); } catch (e) { return {}; } }
   function saveSbCache(c) {
@@ -1007,9 +1172,12 @@
   }
 
   function initMv() {
+    applyMvRatio();
     mvRefreshTimeline();
     drawMv(0);
     renderTlEditor();
+    const ratio = $('mvRatio');
+    if (ratio) ratio.addEventListener('change', () => { applyMvRatio(); saveDraft(); });
     const a = $('mvAudio');
     a.addEventListener('play', () => { mvRefreshTimeline(); mvEnsureLoop(); });
     a.addEventListener('pause', () => { mvStopLoop(); });

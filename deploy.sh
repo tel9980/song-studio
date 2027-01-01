@@ -19,9 +19,10 @@ grep -q "?v=$BUILD" index.html || { echo "版本号替换失败" >&2; exit 1; }
 node "$WRANGLER" deploy --config "$ROOT/worker/wrangler.toml" --name song-studio-api
 
 # 3) 提交、推送，并直接部署静态站到 Cloudflare Pages（不依赖 GitHub webhook）
-git add -A
+# 只暂存本项目文件，避免把工作区里其它项目的改动带进发布提交
+git add index.html app.js sw.js worker/index.js worker/wrangler.toml README.md deploy.sh scripts/
 if ! git diff --cached --quiet; then
-  git commit -m "chore: release v1.6 ($BUILD)"
+  git commit -m "chore: release v1.7 ($BUILD)"
 fi
 git push origin HEAD
 SHA="$(git rev-parse --short HEAD)"

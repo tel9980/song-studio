@@ -1,7 +1,8 @@
 /**
  * 一语成歌 · 音频引擎 Worker（v1.6）
  * 协议：
- *   GET  /api/health                  -> {ok, service, suno, lyria, ace, kv, auth, limits}
+ *   GET  /api/health                  -> {ok, service, suno, lyria, ace, kv, r2, auth, limits}
+ *   GET  /api/file/:key               -> 从 R2 读取永久归档音频（启用 R2 后）
  *   POST /api/generate {title,prompt,lyrics,style,mood,voice,length} -> {taskId, provider} (202) / {audioUrl}
  *   GET  /api/task/:id                -> {status, audioUrl?, error?}
  *   POST /api/lyrics {prompt}         -> {text, model}   （AI 写词的同域代理）
@@ -25,6 +26,7 @@ const MEM = new Map(); // 没配 KV 时的兜底任务表 / 限流表
 
 const LIMITS = { generate: 12, lyrics: 40 }; // 每 IP 每日上限（防止免费额度被刷）
 const ACE_TIMEOUT_MS = 240000; // ACE 排队 + 生成总时限
+const LYRIC_CACHE_TTL = 86400; // 写词结果缓存 24 小时，减少 Pollinations 429
 
 /* ---------- 简单限流 / 可选口令 ---------- */
 function clientIp(request) {
@@ -76,6 +78,26 @@ async function taskGet(env, id) {
     } catch { /* 落到内存 */ }
   }
   return MEM.get('task:' + id) || null;
+}
+
+async function lyricCacheKey(prompt) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(prompt));
+  return 'lyric:' + [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/* ---------- 可选 R2 成曲永久归档（配置 AUDIO_BUCKET 绑定后自动启用）---------- */
+async function archiveAudio(env, id, rawUrl, origin) {
+  if (!env || !env.AUDIO_BUCKET || !/^https:/i.test(rawUrl || '')) return null;
+  try {
+    const r = await fetch(rawUrl, { signal: AbortSignal.timeout(60000) });
+    if (!r.ok || !r.body) return null;
+    const ct = r.headers.get('Content-Type') || 'audio/wav';
+    if (!/^(audio\/|application\/octet-stream)/i.test(ct)) return null;
+    const ext = /mpeg|mp3/i.test(ct) ? 'mp3' : /ogg/i.test(ct) ? 'ogg' : 'wav';
+    const key = `audio/${id}.${ext}`;
+    await env.AUDIO_BUCKET.put(key, r.body, { httpMetadata: { contentType: ct } });
+    return `${origin}/api/file/${key}`;
+  } catch { return null; } // 归档失败不影响出歌
 }
 
 /* ---------- 音频代理白名单 ---------- */
@@ -216,6 +238,7 @@ export default {
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
         kv: !!env.TASKS_KV,
+        r2: !!env.AUDIO_BUCKET,
         auth: !!env.ACCESS_TOKEN,
         limits: LIMITS,
         note: env.SUNO_API_KEY || env.LYRIA_API_KEY || env.HF_TOKEN ? '音频引擎已就绪' : '未配置音频密钥，前端写词仍可正常使用'
@@ -257,6 +280,17 @@ export default {
       try { body = await request.json(); } catch { return json({ error: '请求体需为 JSON' }, 400); }
       const prompt = body && body.prompt;
       if (!prompt || typeof prompt !== 'string') return json({ error: '缺少 prompt' }, 400, { 'X-RateLimit-Remaining': String(rl.remaining) });
+      const ck = await lyricCacheKey(prompt);
+      if (env.TASKS_KV) {
+        try {
+          const hit = await env.TASKS_KV.get(ck);
+          if (hit) {
+            const d = JSON.parse(hit);
+            if (d && d.text) return json({ text: d.text, model: d.model || 'cache', cached: true }, 200,
+              { 'X-Cache': 'HIT', 'X-RateLimit-Remaining': String(rl.remaining) });
+          }
+        } catch { /* 缓存失败则继续正常请求 */ }
+      }
       const models = ['openai', 'openai-fast'];
       let lastErr = '';
       for (const model of models) {
@@ -275,7 +309,11 @@ export default {
           const d = await r.json().catch(() => null);
           const text = d?.choices?.[0]?.message?.content?.trim();
           if (text && text.length >= 20) {
-            return json({ text: text.replace(/^```[\w]*\s*/m, '').replace(/```$/m, '').trim(), model }, 200,
+            const clean = text.replace(/^```[\w]*\s*/m, '').replace(/```$/m, '').trim();
+            if (env.TASKS_KV) {
+              try { await env.TASKS_KV.put(ck, JSON.stringify({ text: clean, model }), { expirationTtl: LYRIC_CACHE_TTL }); } catch { /* ignore */ }
+            }
+            return json({ text: clean, model }, 200,
               { 'X-RateLimit-Remaining': String(rl.remaining) });
           }
           lastErr = '返回内容过短';
@@ -359,12 +397,13 @@ export default {
       const id = decodeURIComponent(m[1]);
       const t = await taskGet(env, id);
       if (!t) return json({ status: 'failed', error: '任务不存在或已过期' }, 404);
+      if (t.status === 'cancelled') return json(t);
       if (t.status === 'running' && t.provider === 'ace') {
         try {
           const remoteUrl = await acePoll(env, t);
           if (remoteUrl) {
             t.status = 'succeeded';
-            t.audioUrl = toProxyUrl(remoteUrl, url.origin);
+            t.audioUrl = (await archiveAudio(env, id, remoteUrl, url.origin)) || toProxyUrl(remoteUrl, url.origin);
             await taskSet(env, id, t);
             return json(t);
           }
@@ -390,13 +429,39 @@ export default {
         const d = await r.json().catch(() => ({}));
         const item = d?.data?.response?.sunoData?.[0] || d?.data?.[0];
         const audioUrl = item?.audio_url || item?.audioUrl || item?.stream_url || d?.audioUrl;
-        if (audioUrl) { t.status = 'succeeded'; t.audioUrl = toProxyUrl(audioUrl, url.origin); await taskSet(env, id, t); return json(t); }
+        if (audioUrl) { t.status = 'succeeded'; t.audioUrl = (await archiveAudio(env, id, audioUrl, url.origin)) || toProxyUrl(audioUrl, url.origin); await taskSet(env, id, t); return json(t); }
         if (d?.data?.status === 'FAILED' || d?.status === 'FAILED') { t.status = 'failed'; t.error = '上游生成失败'; await taskSet(env, id, t); }
         if (d?.data?.status === 'SUCCESS' && !audioUrl) { t.status = 'failed'; t.error = '上游完成但未返回音频地址'; await taskSet(env, id, t); }
         return json(t);
       } catch (e) {
         return json({ ...t, pollError: String(e.message || e) });
       }
+    }
+
+    const mc = url.pathname.match(/^\/api\/task\/([^/]+)\/cancel$/);
+    if (mc && request.method === 'POST') {
+      const id = decodeURIComponent(mc[1]);
+      const t = await taskGet(env, id);
+      if (!t) return json({ status: 'failed', error: '任务不存在或已过期' }, 404);
+      if (t.status === 'running' || t.status === 'queued') {
+        t.status = 'cancelled';
+        t.error = '已取消等待';
+        await taskSet(env, id, t);
+      }
+      return json({ status: t.status, note: '已停止轮询；ACE 远端任务可能仍会跑完，但结果不再保存' });
+    }
+
+    const mf = url.pathname.match(/^\/api\/file\/(audio\/[A-Za-z0-9_-]+\.(wav|mp3|ogg))$/);
+    if (mf && request.method === 'GET' && env.AUDIO_BUCKET) {
+      const obj = await env.AUDIO_BUCKET.get(mf[1]);
+      if (!obj) return json({ error: '音频不存在' }, 404);
+      const h = new Headers();
+      h.set('Content-Type', obj.httpMetadata?.contentType || 'audio/wav');
+      h.set('Cache-Control', 'public, max-age=31536000, immutable');
+      h.set('Access-Control-Allow-Origin', '*');
+      h.set('Accept-Ranges', 'bytes');
+      if (obj.size) h.set('Content-Length', String(obj.size));
+      return new Response(obj.body, { headers: h });
     }
 
     return json({ error: 'Not Found' }, 404);

@@ -6,7 +6,10 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 process.env.NODE_USE_ENV_PROXY = '1';
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+// 仅当本机走 HTTP(S) 代理（代理中间证书）时放宽 TLS 校验；直连保持严格校验
+if (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy) {
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+}
 
 const envFile = process.env.DSH_ENV_FILE || homedir() + '/.dsh/.env';
 const vars = {};
