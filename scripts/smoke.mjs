@@ -51,7 +51,9 @@ async function run() {
   ok(' ACE 引擎就绪', health.ace === true && health.kv === true);
   ok('日限流配置存在', !!health.limits && health.limits.generate > 0, JSON.stringify(health.limits));
   const rl = await jsonReq(BASE + '/api/lyrics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  ok('限流已生效（带 X-RateLimit-Remaining）', rl.headers.get('x-ratelimit-remaining') !== null, 'HTTP ' + rl.status);
+  // v1.11：参数校验排在限流之前 —— 缺 prompt 的 400 不应扣额度，也不会有 X-RateLimit-Remaining
+  ok('无效请求不扣额度（400 且无 X-RateLimit-Remaining）',
+    rl.status === 400 && rl.headers.get('x-ratelimit-remaining') === null, 'HTTP ' + rl.status);
 
   const bad = await jsonReq(BASE + '/api/audio?u=https://evil.example/a.mp3');
   ok('音频代理白名单拦截', bad.status === 400, 'HTTP ' + bad.status);
@@ -73,6 +75,8 @@ async function run() {
   const lfj = await lf.json().catch(() => ({}));
   ok('写词走带 Key 的 gen.pollinations.ai', lf.ok && typeof lfj.text === 'string' && lfj.text.length >= 20,
     'HTTP ' + lf.status + ' ' + JSON.stringify(lfj).slice(0, 160));
+  ok('限流已生效（有效请求带 X-RateLimit-Remaining）',
+    lf.headers.get('x-ratelimit-remaining') !== null, 'HTTP ' + lf.status);
 
   // TTS 语音试听（用时间戳文本保证首次是 MISS，测到真实生成路径）
   const ttsText = 'smoke-tts-' + Date.now() + ': Hello world，这是一段语音试听。';
