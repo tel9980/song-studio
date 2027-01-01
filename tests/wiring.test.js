@@ -48,6 +48,7 @@ describe('v1.17 新功能接线', () => {
     expect(worker).toContain("'/api/stats'");
     expect(worker).toContain("'/api/share'");
     expect(worker).toContain('sharePayload');
+    expect(worker).toContain("checkLimit(env, 'share'");
   });
 
   it('音频代理不再要求 R2 绑定（KV 也能读）', () => {

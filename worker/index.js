@@ -717,7 +717,7 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.17+20270101142719',
+        version: '1.17+20270101142901',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
@@ -1150,6 +1150,9 @@ export default {
       try { d = JSON.parse(rawBody); } catch { return json({ error: '内容不是合法 JSON' }, 400); }
       const song = sharePayload(d);
       if (!song) return json({ error: '缺少标题或歌词' }, 400);
+      // 先校验再计次；分享是公开写 KV 的入口，按 IP 限流（20 次/天，避免被当成免费图床刷）
+      const rl = await checkLimit(env, 'share', clientIp(request));
+      if (!rl.ok) return json({ error: '今天分享次数已用完，明天再试' }, 429, { 'X-RateLimit-Remaining': '0' });
       const id = crypto.randomUUID().slice(0, 8);
       try {
         await env.TASKS_KV.put('share:' + id, JSON.stringify(song), { expirationTtl: SHARE_TTL });
