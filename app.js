@@ -66,7 +66,9 @@
 
   function setMvCrossOrigin(el, url) {
     if (!el) return;
-    if (isCorsSafeAudioUrl(url, API_BASE)) el.crossOrigin = 'anonymous';
+    // blob: / data: 是同源本地数据，不需要也不能带 crossOrigin
+    if (/^(blob:|data:)/i.test(String(url || ''))) { el.removeAttribute('crossorigin'); return; }
+    if (isCorsSafeAudioUrl(url, API_BASE, location.origin)) el.crossOrigin = 'anonymous';
     else el.removeAttribute('crossorigin');
   }
 
@@ -197,7 +199,25 @@
     if (au.getAttribute('src') !== url) au.src = url;
     $('player').classList.add('show');
     if (autoplay) au.play().catch(() => {});
+    syncMvAudio(song, url).catch(() => {}); // MV 直接跟着当前歌曲走，不用再手动点「用成曲音频」
     return url;
+  }
+
+  /* MV 音轨跟着「当前这首歌」自动同步：之前必须手动点「🎧 用成曲音频」，
+     忘了点就会导出无声 MV——这是最常见的无声原因 */
+  let mvAudioFor = null;
+  async function syncMvAudio(song, url) {
+    if (!song) return;
+    const u = url || await songAudioUrl(song);
+    if (!u) return;
+    const a = $('mvAudio');
+    if (!a) return;
+    if (mvAudioFor === song.id && a.getAttribute('src') === u) return;
+    setMvCrossOrigin(a, u);
+    a.src = u;
+    a.load();
+    mvAudioFor = song.id;
+    mvRefreshTimeline();
   }
 
   function loadSongs() {
@@ -411,6 +431,7 @@
         audioUrl: s.audioUrl || ''
       };
       if (s.audioUrl) { $('audio').src = s.audioUrl; $('player').classList.add('show'); }
+      syncMvAudio(state.current, s.audioUrl).catch(() => {});
       toast('这是别人分享的一首歌，可以直接听、看歌词');
     } catch { /* 分享打不开就按正常页面用 */ }
   }
@@ -1064,6 +1085,7 @@
       song.audioProvider = data.provider || 'ace';
       saveSongs(); syncNextSteps();
       cacheAudio(song, url); // 后台存一份到本机，临时链接失效也能播
+      syncMvAudio(song, url).catch(() => {});
       $('statusText').textContent = '出歌完成 · 可以直接试听';
       toast('出歌完成 🎧');
       genOk = true;
@@ -1624,15 +1646,31 @@
   // 把成曲音频解成 AudioBuffer，供 CCapture WebCodecs 直接混流进 MP4（绕过 MediaRecorder 的跨域限制）
   async function mvAudioBuffer(timeoutSec) {
     const a = $('mvAudio');
-    if (!mvHasAudioSrc() || !a.crossOrigin) return null;
+    if (!mvHasAudioSrc()) return null;
+    // 注意：不能拿 a.crossOrigin 当开关——本机缓存（blob:）和同源音频本来就不需要它，
+    // 之前那样判断会让「用成曲音频」载入的本地缓存一律解不出音轨，导出的 MV 就是无声的。
+    const raw = a.currentSrc || a.src || '';
+    const urls = [raw];
+    // 直连上游（没走代理的临时链接）大概率没开 CORS：fetch 不到就改走自己的音频代理
+    if (/^https:/i.test(raw) && API_BASE && !raw.startsWith(API_BASE)) {
+      urls.push(API_BASE + '/api/audio?u=' + encodeURIComponent(raw));
+    }
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
       const ctx = new AC();
       try {
-        const res = await fetch(a.currentSrc || a.src, { signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined });
-        if (!res.ok) return null;
-        const buf = await ctx.decodeAudioData(await res.arrayBuffer());
+        let bytes = null;
+        for (const u of urls) {
+          try {
+            const res = await fetch(u, { signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined });
+            if (!res.ok) continue;
+            bytes = await res.arrayBuffer();
+            if (bytes && bytes.byteLength) break;
+          } catch { /* 换下一个地址 */ }
+        }
+        if (!bytes) return null;
+        const buf = await ctx.decodeAudioData(bytes);
         // 截取到视频实际长度，避免整首歌被编进短片
         const maxLen = Math.min(buf.length, Math.ceil(timeoutSec * buf.sampleRate));
         if (maxLen >= buf.length) return buf;
@@ -1674,6 +1712,7 @@
     const mimeType = types.find(t => MediaRecorder.isTypeSupported(t));
     if (!mimeType) return toast('浏览器不支持视频导出，请改用下载字幕 + 剪映');
     const isMp4 = /mp4/.test(mimeType);
+    if (!hasAudio && mvHasAudioSrc()) toast('浏览器没让录音频轨（多为跨域限制），这次导出的 MV 会没声音 —— 可用电脑浏览器，或下载字幕到剪映配乐');
     const chunks = [];
     const rec = new MediaRecorder(stream, { mimeType });
     mv.recCancelled = false;
@@ -1720,6 +1759,7 @@
     const frameLimit = Math.max(1, Math.ceil(total * fps));
     let audioBuf = await mvAudioBuffer(total);
     const hasAudio = !!audioBuf;
+    if (!hasAudio && mvHasAudioSrc()) toast('音频没读出来（链接过期或跨域），这次 MV 会没声音 —— 先点「🎧 用成曲音频」再导出');
     const capturer = new CC.FrameWrap({
       format: 'mp4', framerate: fps, frameLimit, quality: 90,
       name: ($('songTitle').value || 'song').replace(/[\\/:*?"<>|]/g, '_') + '_MV',
@@ -1754,6 +1794,12 @@
   async function recordMv() {
     mvRefreshTimeline();
     if (!mv.lines.length) return toast('先写好歌词再录制 🎬');
+    // 没有音频却直接导出，出来必然是无声片：先提醒一次，确认后再点才继续
+    if (!mvHasAudioSrc() && !mv.silentAck) {
+      mv.silentAck = true;
+      setTimeout(() => { mv.silentAck = false; }, 15000);
+      return toast('还没有载入音频，这样导出会没声音 —— 先点「🎧 用成曲音频」或选本机音频；确定无声导出请再点一次');
+    }
     const canvas = $('mvCanvas');
     // 先不管 CCapture 有没有下载完：浏览器支持 WebCodecs 就现下，下载失败自动降级到 WebM
     let useCC = typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
@@ -1924,12 +1970,16 @@
     a.addEventListener('pause', () => { mvStopLoop(); });
     a.addEventListener('ended', () => { mvStopLoop(); });
     a.addEventListener('loadedmetadata', () => { mvRefreshTimeline(); drawMv(a.currentTime || 0); });
+    a.addEventListener('error', () => {
+      if (mvHasAudioSrc()) toast('音频载入失败：链接可能过期了 —— 重新出歌，或点「📁 选本机音频」');
+    });
 
     $('mvUseSong').addEventListener('click', async () => {
       const url = await songAudioUrl(state.current);
       if (!url) return toast('还没有成曲音频：写好词自动出歌后这里就能用，也可以选本机音频');
       setMvCrossOrigin(a, url);
       a.src = url; a.load(); mvRefreshTimeline();
+      mvAudioFor = state.current && state.current.id;
       toast('已载入成曲音频，点「播放预览」🎧');
     });
     $('mvFile').addEventListener('change', e => {

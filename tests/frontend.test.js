@@ -123,6 +123,12 @@ describe('isCorsSafeAudioUrl', () => {
     expect(isCorsSafeAudioUrl('https://xxx.hf.space/audio.wav', api, origin)).toBe(false);
     expect(isCorsSafeAudioUrl(null, api, origin)).toBe(false);
   });
+  it('blob: 本机缓存要带上页面 origin 才判为安全（MV 音轨就靠这个）', () => {
+    const blob = 'blob:https://mc.1211.cc.cd/6f1c2e00-1111-2222-3333-444455556666';
+    expect(isCorsSafeAudioUrl(blob, api, origin)).toBe(true);
+    // 不传 locationOrigin 时会把 blob 判成第三方——setMvCrossOrigin 必须传 location.origin
+    expect(isCorsSafeAudioUrl(blob, api)).toBe(false);
+  });
 });
 
 describe('mapSubtitleOverride（v1.10 + 下标去重修复）', () => {

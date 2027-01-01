@@ -51,6 +51,16 @@ describe('v1.17 新功能接线', () => {
     expect(worker).toContain("checkLimit(env, 'share'");
   });
 
+  it('MV 音轨：本地缓存也能解出音频，且没音频时先提醒', () => {
+    // 之前拿 a.crossOrigin 当开关，blob: 音频一律解不出音轨 → 导出无声 MV
+    expect(app).toContain('不能拿 a.crossOrigin 当开关');
+    expect(app).toContain("blob:|data:");
+    expect(app).toContain("确定无声导出请再点一次");
+    expect(app).toContain("/api/audio?u=");
+    // 出歌/载入作品时 MV 自动跟着当前歌曲，不再依赖手动点「用成曲音频」
+    expect(app).toContain('syncMvAudio');
+  });
+
   it('音频代理不再要求 R2 绑定（KV 也能读）', () => {
     expect(worker).toContain('AUDIO_KV_TTL');
     expect(worker).toContain('base64ToArray');

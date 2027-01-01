@@ -1,6 +1,6 @@
 {
   "name": "song-studio",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "description": "一语成歌 · 小白 AI 写歌工作台",
   "private": true,
   "scripts": {

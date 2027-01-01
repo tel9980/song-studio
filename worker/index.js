@@ -717,7 +717,7 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.17+20270101142901',
+        version: '1.18+20270101145410',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
