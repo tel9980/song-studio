@@ -18,7 +18,7 @@
 
 **v1.10（MP4 导出 / 动效模板 / 限流加固 / 时间轴对齐）**：歌词 MV 改用 [CCapture.js](https://github.com/spite/ccapture.js) 虚拟时钟 + WebCodecs 固定帧率导出 **MP4**（支持把成曲解码为 AudioBuffer 混入音轨；不支持 WebCodecs 的浏览器自动回退 WebM）；音频地址统一按同源或 Worker `/api/audio`、`/api/file/audio/` 判定加 `crossOrigin="anonymous"`，R2 归档也返回 `Access-Control-Expose-Headers`，解决跨域音频污染画布导致「录出来无声」；MV 新增 5 套动效主题（星夜霓虹 / 暖阳胶片 / 深海静谧 / 国风墨韵 / 极简黑白），样式与 Canvas 绘制解耦；时间轴加入句间呼吸间隙与标点停顿，支持边播「打点」及粘贴 SRT / LRC 一键对齐；可选配 `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` 启用跨 isolate 原子限流（未配则沿用内存 + KV，失败自动降级）。
 
-**v1.11（门禁 / 移动端 / 安全头版）**：发布链路补上门禁（GitHub Actions 先 `npm ci && npm test` 再部署，57 个单测不过就不上线）；`deploy.sh` 不再写死 wrangler 路径（`$WRANGLER` → PATH → 本项目 `node_modules` → `npx --yes wrangler`），`git add -A .` 不再漏新文件；构建戳统一走 `scripts/build.sh` 且幂等，版本号只在 `package.json` 一处；Worker：`/api/metrics` 事件名白名单 + 不再 KV 读改写丢计数、限流改在参数校验之后扣、R2 `GET /api/file` 支持 `Range` 分段（iOS Safari 可拖进度条）、`/api/lyrics` 支持 SSE 流式输出（首字 1–2 秒）、音频代理白名单收紧到具体 Space 子域；前端：写词边生成边填框、出歌 taskId 落 localStorage（刷新后续跑，不白耗额度）、CCapture 改到点「导出 MP4」时才按需加载（首屏少 114KB，SW 不再预缓存）、MV 录制结束立即释放整首 PCM、`lib/song-utils.js` 拆出纯函数并让测试直接测真实实现、补 `manifest.json` + PWA 图标（可「添加到主屏幕」）、`_headers` 加 CSP / nosniff / Referrer-Policy 与静态资源缓存策略、MV 画布与控件补 `aria-label` 与 `aria-live` 状态播报。
+**v1.11（门禁 / 移动端 / 安全头版）**：发布链路补上门禁（`.github/workflows/ci.yml` 在每次 push / PR 上跑 `npm ci && npm test` + 语法检查，57 个单测，红了就别发布）；`deploy.sh` 不再写死 wrangler 路径（`$WRANGLER` → PATH → 本项目 `node_modules` → `npx --yes wrangler`），`git add -A .` 不再漏新文件；构建戳统一走 `scripts/build.sh` 且幂等，版本号只在 `package.json` 一处；Worker：`/api/metrics` 事件名白名单 + 不再 KV 读改写丢计数、限流改在参数校验之后扣、R2 `GET /api/file` 支持 `Range` 分段（iOS Safari 可拖进度条）、`/api/lyrics` 支持 SSE 流式输出（首字 1–2 秒）、音频代理白名单收紧到具体 Space 子域；前端：写词边生成边填框、出歌 taskId 落 localStorage（刷新后续跑，不白耗额度）、CCapture 改到点「导出 MP4」时才按需加载（首屏少 114KB，SW 不再预缓存）、MV 录制结束立即释放整首 PCM、`lib/song-utils.js` 拆出纯函数并让测试直接测真实实现、补 `manifest.json` + PWA 图标（可「添加到主屏幕」）、`_headers` 加 CSP / nosniff / Referrer-Policy 与静态资源缓存策略、MV 画布与控件补 `aria-label` 与 `aria-live` 状态播报。
 
 ## 当前状态
 
@@ -102,7 +102,7 @@ npx wrangler secret put UPSTASH_REDIS_REST_TOKEN    # 可选：与上一行配�
 
 **线上地址：https://mc.1211.cc.cd**（Cloudflare Pages 项目 `song-studio`，账号 fb907；自定义域名在 1211.cc.cd 的 DNS 里配 CNAME → `song-studio-cyn.pages.dev`）。
 
-静态站，只有版本戳注入一步（`bash scripts/build.sh`，幂等；发布时自动跑）。推送后 GitHub Actions 先跑单测再部署，也可以一键发布：
+静态站，只有版本戳注入一步（`bash scripts/build.sh`，幂等；发布时自动跑）。CI（GitHub Actions）只跑单测门禁，部署由本机 `./deploy.sh` 完成（Worker + Pages 直接上传，不依赖 GitHub 密钥，所以 Actions 里不需要 Cloudflare Secret）：
 
 - 构建命令：留空
 - 输出目录：`.`
