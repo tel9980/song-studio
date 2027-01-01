@@ -999,7 +999,7 @@
     // 不自动触发出歌：用户可能只想写歌词做 MV，不一定要等 10-40 秒出歌
     if (state.engineReady) {
       toast('歌词写好了 🎶', { label: '🎧 现在就出歌', fn: () => { if (state.current) runEngine(state.current, 0); } });
-      $('statusText').textContent = '歌词写好了 · 点「现在就出歌」开始生成成曲（约 10–40 秒），也可以先做 MV';
+      $('statusText').textContent = '歌词写好了 · 点「🎧 出这首歌」开始生成成曲（约 10–40 秒），也可以先做 MV';
     } else {
       toast('歌词写好了 🎶');
     }
