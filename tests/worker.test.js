@@ -126,9 +126,16 @@ function loadWorkerFn(name, fetchImpl = fetch, extra = {}) {
   );
 }
 
+// v1.13：checkLimitAtomic / checkLimitD1 / refundLimit 现在引用这些模块级小函数，测试时显式传入
+const RATE_DEPS = {
+  isoDay: (d = new Date()) => d.toISOString().slice(0, 10),
+  rateKey: (day, kind, ip) => `rl:${day}:${kind}:${ip}`,
+  dayMinus: (day, days) => { const x = new Date(day + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() - days); return x.toISOString().slice(0, 10); }
+};
+
 describe('checkLimitAtomic', () => {
   it('未配置 Upstash 时返回 null，回落本地策略', async () => {
-    const fn = loadWorkerFn('checkLimitAtomic');
+    const fn = loadWorkerFn('checkLimitAtomic', fetch, RATE_DEPS);
     expect(await fn({}, 'generate', '1.2.3.4', 12)).toBe(null);
   });
   it('Redis INCR 原子自增，跨 isolate 严格计数', async () => {
@@ -141,18 +148,18 @@ describe('checkLimitAtomic', () => {
       }
       return { ok: true, json: async () => cmds.map(([op, key]) => ({ result: op === 'INCR' ? store.get(key) : 1 })) };
     };
-    const fn = loadWorkerFn('checkLimitAtomic', fakeFetch);
+    const fn = loadWorkerFn('checkLimitAtomic', fakeFetch, RATE_DEPS);
     const env = { UPSTASH_REDIS_REST_URL: 'https://example.upstash.io', UPSTASH_REDIS_REST_TOKEN: 'tok' };
     const r1 = await fn(env, 'generate', '1.2.3.4', 2);
     const r2 = await fn(env, 'generate', '1.2.3.4', 2);
     const r3 = await fn(env, 'generate', '1.2.3.4', 2);
-    expect(r1).toEqual({ ok: true, remaining: 1, backend: 'redis' });
-    expect(r2).toEqual({ ok: true, remaining: 0, backend: 'redis' });
-    expect(r3).toEqual({ ok: false, remaining: 0, backend: 'redis' });
+    expect(r1).toEqual({ ok: true, remaining: 1, backend: 'redis', day: expect.any(String) });
+    expect(r2).toEqual({ ok: true, remaining: 0, backend: 'redis', day: expect.any(String) });
+    expect(r3).toEqual({ ok: false, remaining: 0, backend: 'redis', day: expect.any(String) });
     expect([...store.keys()].some(k => k.endsWith(':ttl'))).toBe(true);
   });
   it('Redis 故障时返回 null 不阻断请求', async () => {
-    const fn = loadWorkerFn('checkLimitAtomic', async () => { throw new Error('network down'); });
+    const fn = loadWorkerFn('checkLimitAtomic', async () => { throw new Error('network down'); }, RATE_DEPS);
     expect(await fn({ UPSTASH_REDIS_REST_URL: 'https://x', UPSTASH_REDIS_REST_TOKEN: 't' }, 'generate', '1.2.3.4', 12)).toBe(null);
   });
 });
@@ -188,5 +195,68 @@ describe('lyricProviders（写词通道顺序）', () => {
   it('env 为空也不炸', () => {
     expect(fn(undefined).map(x => x.id)).toEqual(['pollinations']);
     expect(fn(null).map(x => x.id)).toEqual(['pollinations']);
+  });
+});
+
+// ---- v1.13 限流退次数 / 内部字段剥离 / ACE 瞬时错误重试 ----
+describe('taskOut / aceRetryable（v1.13）', () => {
+  it('taskOut 剥掉 ip / rlDay / req，其余字段原样保留', () => {
+    const fn = loadWorkerFn('taskOut');
+    const t = fn({ id: 't1', status: 'running', ip: '1.2.3.4', rlDay: '2027-01-01', req: { title: 'x' }, audioUrl: 'u' });
+    expect(t).toEqual({ id: 't1', status: 'running', audioUrl: 'u' });
+  });
+  it('aceRetryable 只认瞬时错误，超时和取消不算', () => {
+    const fn = loadWorkerFn('aceRetryable');
+    expect(fn(new Error('ACE 上游报错（免费 GPU 可能被占用或配额用尽），稍后再试'))).toBe(true);
+    expect(fn(new Error('ACE 取结果失败 HTTP 502'))).toBe(true);
+    expect(fn(new Error('ACE 生成超时（免费 GPU 排队），稍后再试'))).toBe(false);
+    expect(fn('已取消等待')).toBe(false);
+    expect(fn(null)).toBe(false);
+  });
+});
+
+describe('checkLimitD1（v1.13 强一致限流）', () => {
+  it('UPSERT ... RETURNING n 原子计数，第 3 次超限', async () => {
+    let n = 0;
+    const db = { prepare: () => ({ bind: () => ({ first: async () => ({ n: ++n }), run: async () => ({ meta: { changes: 0 } }) }) }) };
+    const fn = loadWorkerFn('checkLimitD1', fetch, RATE_DEPS);
+    const env = { RATE_DB: db };
+    expect(await fn(env, 'generate', '1.2.3.4', 2, '2027-01-01')).toEqual({ ok: true, remaining: 1, backend: 'd1' });
+    expect(await fn(env, 'generate', '1.2.3.4', 2, '2027-01-01')).toEqual({ ok: true, remaining: 0, backend: 'd1' });
+    expect(await fn(env, 'generate', '1.2.3.4', 2, '2027-01-01')).toEqual({ ok: false, remaining: 0, backend: 'd1' });
+  });
+  it('每天第一次出歌顺手清理 7 天前旧行', async () => {
+    const calls = [];
+    const db = { prepare: (sql) => ({ bind: (...a) => ({ first: async () => ({ n: 1 }), run: async () => { calls.push([sql, ...a]); return { meta: { changes: 1 } }; } }) }) };
+    const fn = loadWorkerFn('checkLimitD1', fetch, RATE_DEPS);
+    await fn({ RATE_DB: db }, 'generate', '1.2.3.4', 12, '2027-01-08');
+    expect(calls.length).toBe(1);
+    expect(calls[0][0]).toMatch(/DELETE FROM rate_limits WHERE day </);
+    expect(calls[0][1]).toBe('2027-01-01');
+  });
+  it('没配 RATE_DB 或 D1 报错时返回 null，让后面后端兜底', async () => {
+    const fn = loadWorkerFn('checkLimitD1', fetch, RATE_DEPS);
+    expect(await fn({}, 'generate', '1.2.3.4', 12, '2027-01-01')).toBe(null);
+    expect(await fn(null, 'generate', '1.2.3.4', 12, '2027-01-01')).toBe(null);
+    const boom = { prepare: () => { throw new Error('D1 down'); } };
+    expect(await fn({ RATE_DB: boom }, 'generate', '1.2.3.4', 12, '2027-01-01')).toBe(null);
+  });
+});
+
+describe('refundLimit（v1.13 失败退次数）', () => {
+  it('D1 后端把当日计数减 1', async () => {
+    const calls = [];
+    const db = { prepare: (sql) => ({ bind: (...a) => ({ run: async () => { calls.push([sql, ...a]); return { meta: { changes: 1 } }; } }) }) };
+    const fn = loadWorkerFn('refundLimit', fetch, { ...RATE_DEPS, RL_MEM: new Map() });
+    const ok = await fn({ RATE_DB: db }, 'generate', '1.2.3.4', '2027-01-01');
+    expect(ok).toBe(true);
+    expect(calls[0][0]).toMatch(/UPDATE rate_limits SET n = n - 1/);
+    expect(calls[0][1]).toBe('rl:2027-01-01:generate:1.2.3.4');
+  });
+  it('内存计数也能退回去', async () => {
+    const mem = new Map([['rl:2027-01-01:generate:1.2.3.4', { count: 3, day: '2027-01-01', exp: Date.now() + 60000 }]]);
+    const fn = loadWorkerFn('refundLimit', fetch, { ...RATE_DEPS, RL_MEM: mem });
+    expect(await fn({}, 'generate', '1.2.3.4', '2027-01-01')).toBe(true);
+    expect(mem.get('rl:2027-01-01:generate:1.2.3.4').count).toBe(2);
   });
 });

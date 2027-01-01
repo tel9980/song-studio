@@ -1,5 +1,5 @@
 /**
- * 一语成歌 · 音频引擎 Worker（v1.12）
+ * 一语成歌 · 音频引擎 Worker（v1.13）
  * 协议：
  *   GET  /api/health                  -> {ok, service, suno, lyria, ace, gemini, kv, r2, auth, limits}
  *   GET  /api/file/:key               -> 从 R2 读取永久归档音频（启用 R2 后）
@@ -17,7 +17,8 @@
  *   - GEMINI_API_KEY：Gemini 反代（OpenAI 兼容 /v1，默认 https://ge.1211.cc.cd/v1）的密钥，配了它写词优先走 Gemini
  *   - GEMINI_BASE / GEMINI_MODEL（可选）：反代地址与默认模型，默认 https://ge.1211.cc.cd/v1 与 models/gemini-3.5-flash-lite
  *   - ACCESS_TOKEN（可选）：给 /api/generate 与 /api/lyrics 加一道 Bearer 口令
- * 任务表与限流优先存 KV（binding TASKS_KV），没配 KV 时退回 isolate 内存 Map。
+ * 任务表存 KV（binding TASKS_KV），没配时退回 isolate 内存 Map；
+ * 限流优先走 D1（binding RATE_DB，SQL 原子自增），没配再退 Upstash Redis → 内存+KV。
  */
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -118,11 +119,40 @@ function checkAuth(request, env) {
   if (!env.ACCESS_TOKEN) return true;
   return request.headers.get('Authorization') === 'Bearer ' + env.ACCESS_TOKEN;
 }
-// 强一致限流后端（可选）：配了 UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN 时
+function rateKey(day, kind, ip) { return `rl:${day}:${kind}:${ip}`; }
+function isoDay(d = new Date()) { return d.toISOString().slice(0, 10); }
+function dayMinus(day, days) {
+  const d = new Date(day + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() - days);
+  return d.toISOString().slice(0, 10);
+}
+
+// 强一致限流（首选）：Cloudflare D1。单条 UPSERT ... RETURNING 在 SQLite 内是原子的，
+// 多个 isolate 同时打进来也不会少计；没配 RATE_DB 时返回 null，自动落到后面的后端。
+async function checkLimitD1(env, kind, ip, cap, day) {
+  const db = env && env.RATE_DB;
+  if (!db || typeof db.prepare !== 'function') return null;
+  const key = rateKey(day, kind, ip);
+  try {
+    const row = await db.prepare(
+      'INSERT INTO rate_limits (k, n, day) VALUES (?, 1, ?) ON CONFLICT(k) DO UPDATE SET n = n + 1 RETURNING n'
+    ).bind(key, day).first();
+    const count = Number(row && row.n) || 1;
+    // 每天每个 IP 第一次出歌时顺手清理 7 天前的旧行，表不会无限长（失败无所谓）
+    if (count === 1 && kind === 'generate') {
+      try { await db.prepare('DELETE FROM rate_limits WHERE day < ?').bind(dayMinus(day, 7)).run(); } catch { /* ignore */ }
+    }
+    return { ok: count <= cap, remaining: Math.max(0, cap - count), backend: 'd1' };
+  } catch {
+    return null; // D1 故障时退回后面的本地策略，不阻断用户
+  }
+}
+
+// 强一致限流（可选备选）：配了 UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN 时
 // 用 Redis INCR/EXPIRE 原子自增，跨 isolate 不会少计；没配则保持内存优先 + KV 兜底
 async function checkLimitAtomic(env, kind, ip, cap) {
-  const day = new Date().toISOString().slice(0, 10);
-  const key = `rl:${day}:${kind}:${ip}`;
+  const day = isoDay();
+  const key = rateKey(day, kind, ip);
   const base = String(env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '');
   const token = env.UPSTASH_REDIS_REST_TOKEN;
   if (!base || !token) return null;
@@ -139,18 +169,54 @@ async function checkLimitAtomic(env, kind, ip, cap) {
     const [n] = await cmd(['INCR', key]);
     const count = Number(n) || 1;
     if (count === 1) await cmd(['EXPIRE', key, secondsUntilEndOfDay()]);
-    return { ok: count <= cap, remaining: Math.max(0, cap - count), backend: 'redis' };
+    return { ok: count <= cap, remaining: Math.max(0, cap - count), backend: 'redis', day };
   } catch {
     return null; // 外部限流故障时退回本地策略，不阻断用户
   }
 }
 
+/**
+ * 失败退次数：把当天这个 IP 的计数减 1（出歌失败 / 用户取消 / 上游报错时调用）。
+ * 各后端都尽量退；退不动就算了，不能让"退款"把请求搞挂。
+ */
+async function refundLimit(env, kind, ip, day) {
+  if (!ip) return false;
+  day = day || isoDay();
+  const key = rateKey(day, kind, ip);
+  let done = false;
+  if (env && env.RATE_DB && typeof env.RATE_DB.prepare === 'function') {
+    try {
+      const r = await env.RATE_DB.prepare('UPDATE rate_limits SET n = n - 1 WHERE k = ? AND n > 0').bind(key).run();
+      if (r && (r.meta?.changes ?? r.changes ?? 0) > 0) done = true;
+    } catch { /* ignore */ }
+  }
+  const rbase = String((env && env.UPSTASH_REDIS_REST_URL) || '').replace(/\/$/, '');
+  const rtoken = env && env.UPSTASH_REDIS_REST_TOKEN;
+  if (rbase && rtoken) {
+    try {
+      const r = await fetch(rbase + '/decr/' + encodeURIComponent(key), { headers: { Authorization: 'Bearer ' + rtoken } });
+      if (r.ok) done = true;
+    } catch { /* ignore */ }
+  }
+  const m = RL_MEM.get(key);
+  if (m && m.count > 0) { m.count -= 1; done = true; }
+  if (env && env.TASKS_KV) {
+    try {
+      const cur = Number(await env.TASKS_KV.get(key)) || 0;
+      if (cur > 0) { await env.TASKS_KV.put(key, String(cur - 1), { expirationTtl: secondsUntilEndOfDay() }); done = true; }
+    } catch { /* ignore */ }
+  }
+  return done;
+}
+
 async function checkLimit(env, kind, ip) {
   const cap = LIMITS[kind] || 20;
+  const day = isoDay();
+  const d1 = await checkLimitD1(env, kind, ip, cap, day);
+  if (d1) return { ...d1, day };
   const atomic = await checkLimitAtomic(env, kind, ip, cap);
   if (atomic) return atomic;
-  const day = new Date().toISOString().slice(0, 10);
-  const key = `rl:${day}:${kind}:${ip}`;
+  const key = rateKey(day, kind, ip);
   const now = Date.now();
 
   // 1) 内存优先：同一 isolate 内原子读写，无竞态
@@ -210,6 +276,24 @@ async function markCancelled(env, id) {
   if (env && env.TASKS_KV) {
     try { await env.TASKS_KV.put('cancel:' + id, '1', { expirationTtl: 7200 }); } catch { /* 内存标记仍生效 */ }
   }
+}
+
+/** 对外返回任务时去掉内部字段（IP、重试用的原始请求、日键） */
+function taskOut(t) {
+  if (!t || typeof t !== 'object') return t;
+  const { ip, rlDay, req, ...rest } = t;
+  return rest;
+}
+/** ACE 偶发错误值得重来一次（免费 GPU 被占用 / 瞬时 5xx）；超时和取消不在其中 */
+function aceRetryable(err) {
+  const s = String(err && err.message || err);
+  return /ACE 上游报错|ACE 取结果失败 HTTP 5|ACE 完成但未返回音频|ACE 返回解析失败/.test(s);
+}
+/** 任务失败 / 取消时把这次额度退回去（只退一次） */
+async function refundTask(env, t) {
+  if (!t || t.refunded || !t.ip) return false;
+  t.refunded = true;
+  return refundLimit(env, 'generate', t.ip, t.rlDay);
 }
 
 async function lyricCacheKey(prompt) {
@@ -487,7 +571,7 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.12+20270101122421',
+        version: '1.13+20270101132906',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
@@ -496,7 +580,7 @@ export default {
         kv: kvOk,
         r2: r2Ok,
         auth: !!env.ACCESS_TOKEN,
-        rateLimitBackend: env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN ? 'redis' : 'mem+kv',
+        rateLimitBackend: env.RATE_DB ? 'd1' : (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN ? 'redis' : 'mem+kv'),
         limits: LIMITS,
         kvError: kvErr || undefined,
         r2Error: r2Err || undefined,
@@ -556,7 +640,8 @@ export default {
           }
         } catch { /* 缓存失败则继续正常请求 */ }
       }
-      const rl = await checkLimit(env, 'lyrics', clientIp(request));
+      const ip = clientIp(request);
+      const rl = await checkLimit(env, 'lyrics', ip);
       if (!rl.ok) return json({ error: '今日 AI 写词次数已用完，明天再试或改用本地模板' }, 429, { 'X-RateLimit-Remaining': '0' });
       const rlHeader = { 'X-RateLimit-Remaining': String(rl.remaining) };
       let lastErr = '';
@@ -596,6 +681,7 @@ export default {
           } catch (e) { lastErr = String(e && e.message || e); }
         }
       }
+      await refundLimit(env, 'lyrics', ip, rl.day); // 一条都没写出来，不扣次数
       return json({ error: 'AI 写词暂时不可用：' + lastErr }, 502);
     }
 
@@ -625,7 +711,8 @@ export default {
           }
         } catch { /* 缓存失败则继续正常请求 */ }
       }
-      const rl = await checkLimit(env, 'tts', clientIp(request));
+      const ip = clientIp(request);
+      const rl = await checkLimit(env, 'tts', ip);
       if (!rl.ok) return json({ error: '今日语音试听次数已用完，明天再试' }, 429, { 'X-RateLimit-Remaining': '0' });
       let up;
       try {
@@ -635,10 +722,12 @@ export default {
           body: JSON.stringify({ model, voice, input: text })
         });
       } catch (e) {
+        await refundLimit(env, 'tts', ip, rl.day);
         return json({ error: '语音服务连接失败：' + String(e && e.message || e) }, 502);
       }
       if (!up.ok || !up.body) {
         const detail = (await up.text().catch(() => '')).slice(0, 200);
+        await refundLimit(env, 'tts', ip, rl.day);
         return json({ error: '语音生成失败 HTTP ' + up.status + ' ' + detail }, 502);
       }
       const buf = await up.arrayBuffer(); // 先取字节：缓存要写，响应也要用同一份
@@ -666,12 +755,15 @@ export default {
       if (body?.lyrics && String(body.lyrics).length > 5000) return json({ error: 'lyrics 过长（最多 5000 字）' }, 400);
       if (body?.prompt && String(body.prompt).length > 2000) return json({ error: 'prompt 过长（最多 2000 字）' }, 400);
       if (body?.title && String(body.title).length > 100) return json({ error: 'title 过长（最多 100 字）' }, 400);
-      const rl = await checkLimit(env, 'generate', clientIp(request));
+      const ip = clientIp(request);
+      const rl = await checkLimit(env, 'generate', ip);
       if (!rl.ok) return json({ error: '今日出歌次数已用完，明天再来（写词和 MV 仍可正常使用）' }, 429, { 'X-RateLimit-Remaining': '0' });
 
       const taskId = crypto.randomUUID();
       const h = { 'X-RateLimit-Remaining': String(rl.remaining) };
-      await taskSet(env, taskId, { status: 'queued', createdAt: Date.now(), title: body.title || '未命名' });
+      // ip / rlDay 只用于失败退次数，对外返回前由 taskOut 剥掉
+      const meta = { createdAt: Date.now(), title: body.title || '未命名', ip, rlDay: rl.day || isoDay() };
+      await taskSet(env, taskId, { status: 'queued', ...meta });
 
       try {
         if (env.SUNO_API_KEY) {
@@ -694,7 +786,7 @@ export default {
           if (!r.ok) throw new Error(`Suno HTTP ${r.status}: ${JSON.stringify(d).slice(0, 300)}`);
           const id = d?.data?.[0]?.id || d?.taskId || d?.id;
           if (!id) throw new Error('Suno 未返回任务 ID: ' + JSON.stringify(d).slice(0, 300));
-          await taskSet(env, taskId, { status: 'running', provider: 'suno', remoteId: id, createdAt: Date.now(), title: body.title });
+          await taskSet(env, taskId, { ...meta, status: 'running', provider: 'suno', remoteId: id });
           return json({ taskId, provider: 'suno' }, 202, h);
         }
         if (env.LYRIA_API_KEY) {
@@ -711,23 +803,26 @@ export default {
           const part = d?.candidates?.[0]?.content?.parts?.find(p => p?.inlineData?.data);
           if (!part) throw new Error('Lyria 未返回音频数据: ' + JSON.stringify(d).slice(0, 300));
           const audioUrl = 'data:audio/wav;base64,' + part.inlineData.data;
-          await taskSet(env, taskId, { status: 'succeeded', provider: 'lyria', audioUrl, createdAt: Date.now(), title: body.title });
+          await taskSet(env, taskId, { ...meta, status: 'succeeded', provider: 'lyria', audioUrl });
           return json({ taskId, audioUrl, provider: 'lyria' }, 200, h);
         }
         if (env.HF_TOKEN) {
           // 异步：只提交排队拿 event_id，结果由 /api/task/:id 轮询，避免 Worker 长请求超时
           const sub = await aceSubmit(env, body);
           await taskSet(env, taskId, {
-            status: 'running', provider: 'ace', eventId: sub.eventId, space: sub.space,
-            createdAt: Date.now(), title: body.title
+            ...meta, status: 'running', provider: 'ace', eventId: sub.eventId, space: sub.space,
+            // 存一份出歌参数：上游偶发出错时自动重提，不用用户重新点一次
+            req: { title: body.title, prompt: body.prompt, lyrics: body.lyrics, style: body.style, mood: body.mood, voice: body.voice, length: body.length }
           });
           return json({ taskId, provider: 'ace', status: 'running' }, 202, h);
         }
+        await refundLimit(env, 'generate', ip, meta.rlDay); // 没配引擎，不该扣额度
         return json({ error: '音频引擎未配置：请先在 Worker Settings → Secrets 添加 SUNO_API_KEY / LYRIA_API_KEY / HF_TOKEN。免费 AI 写词仍可直接使用。' }, 503);
       } catch (e) {
         const msg = String(e.message || e);
-        await taskSet(env, taskId, { status: 'failed', error: msg, createdAt: Date.now() });
-        return json({ taskId, status: 'failed', error: msg }, 502, h);
+        await refundLimit(env, 'generate', ip, meta.rlDay); // 提交失败，退回这次额度
+        await taskSet(env, taskId, { ...meta, status: 'failed', error: msg, refunded: true });
+        return json({ taskId, status: 'failed', error: msg, quotaRefunded: true }, 502, h);
       }
     }
 
@@ -737,39 +832,53 @@ export default {
       const t = await taskGet(env, id);
       if (!t) return json({ status: 'failed', error: '任务不存在或已过期' }, 404);
       if (t.status === 'cancelled' || await isCancelled(env, id)) {
-        if (t.status !== 'cancelled') { t.status = 'cancelled'; t.error = '已取消等待'; await taskSet(env, id, t); }
-        return json(t);
+        if (t.status !== 'cancelled') { t.status = 'cancelled'; t.error = '已取消等待'; await refundTask(env, t); await taskSet(env, id, t); }
+        return json(taskOut(t));
       }
       if (t.status === 'running' && t.provider === 'ace') {
         try {
           const remoteUrl = await acePoll(env, t);
           if (await isCancelled(env, id)) {
             t.status = 'cancelled'; t.error = '已取消等待'; await taskSet(env, id, t);
-            return json(t);
+            return json(taskOut(t));
           }
           if (remoteUrl) {
             t.status = 'succeeded';
             t.audioUrl = (await archiveAudio(env, id, remoteUrl, url.origin)) || toProxyUrl(env, remoteUrl, url.origin);
             await taskSet(env, id, t);
-            return json(t);
+            return json(taskOut(t));
           }
           if (Date.now() - (t.createdAt || 0) > ACE_TIMEOUT_MS) {
             t.status = 'failed';
             t.error = 'ACE 生成超时（免费 GPU 排队），稍后再试';
+            await refundTask(env, t); // 没出歌，退回当天额度
             await taskSet(env, id, t);
           }
         } catch (e) {
           if (await isCancelled(env, id)) {
             t.status = 'cancelled'; t.error = '已取消等待'; await taskSet(env, id, t);
-            return json(t);
+            return json(taskOut(t));
+          }
+          // 免费 GPU 偶发被占用：自动重新排队提交一次，用户不用重新点
+          if (aceRetryable(e) && (t.aceRetries || 0) < 1 && t.req) {
+            try {
+              const sub = await aceSubmit(env, t.req);
+              t.aceRetries = 1;
+              t.eventId = sub.eventId;
+              t.space = sub.space;
+              t.status = 'running';
+              await taskSet(env, id, t);
+              return json(taskOut(t));
+            } catch { /* 重提也失败，走下面的失败分支 */ }
           }
           t.status = 'failed';
           t.error = String(e.message || e);
+          await refundTask(env, t);
           await taskSet(env, id, t);
         }
-        return json(t);
+        return json(taskOut(t));
       }
-      if (t.status !== 'running' || t.provider !== 'suno') return json(t);
+      if (t.status !== 'running' || t.provider !== 'suno') return json(taskOut(t));
       // 轮询上游 Suno 兼容任务状态
       try {
         const base = (env.SUNO_API_BASE || 'https://api.sunoapi.org/api/v1').replace(/\/$/, '');
@@ -779,12 +888,12 @@ export default {
         const d = await r.json().catch(() => ({}));
         const item = d?.data?.response?.sunoData?.[0] || d?.data?.[0];
         const audioUrl = item?.audio_url || item?.audioUrl || item?.stream_url || d?.audioUrl;
-        if (audioUrl) { t.status = 'succeeded'; t.audioUrl = (await archiveAudio(env, id, audioUrl, url.origin)) || toProxyUrl(env, audioUrl, url.origin); await taskSet(env, id, t); return json(t); }
-        if (d?.data?.status === 'FAILED' || d?.status === 'FAILED') { t.status = 'failed'; t.error = '上游生成失败'; await taskSet(env, id, t); }
-        if (d?.data?.status === 'SUCCESS' && !audioUrl) { t.status = 'failed'; t.error = '上游完成但未返回音频地址'; await taskSet(env, id, t); }
-        return json(t);
+        if (audioUrl) { t.status = 'succeeded'; t.audioUrl = (await archiveAudio(env, id, audioUrl, url.origin)) || toProxyUrl(env, audioUrl, url.origin); await taskSet(env, id, t); return json(taskOut(t)); }
+        if (d?.data?.status === 'FAILED' || d?.status === 'FAILED') { t.status = 'failed'; t.error = '上游生成失败'; await refundTask(env, t); await taskSet(env, id, t); }
+        if (d?.data?.status === 'SUCCESS' && !audioUrl) { t.status = 'failed'; t.error = '上游完成但未返回音频地址'; await refundTask(env, t); await taskSet(env, id, t); }
+        return json(taskOut(t));
       } catch (e) {
-        return json({ ...t, pollError: String(e.message || e) });
+        return json({ ...taskOut(t), pollError: String(e.message || e) });
       }
     }
 
@@ -796,6 +905,7 @@ export default {
       if (t.status === 'running' || t.status === 'queued') {
         t.status = 'cancelled';
         t.error = '已取消等待';
+        await refundTask(env, t); // 用户自己取消，不算用掉一次
         await markCancelled(env, id);
         await taskSet(env, id, t);
       }

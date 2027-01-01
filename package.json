@@ -1,6 +1,6 @@
 {
   "name": "song-studio",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "description": "一语成歌 · 小白 AI 写歌工作台",
   "private": true,
   "scripts": {
@@ -14,5 +14,6 @@
   },
   "devDependencies": {
     "vitest": "^1.0.0"
-  }
+  },
+  "license": "MIT"
 }

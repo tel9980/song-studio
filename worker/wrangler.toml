@@ -6,6 +6,12 @@ compatibility_date = "2025-01-01"
 binding = "TASKS_KV"
 id = "c82d4a58e0d249bf8e88427d9238f579"
 
+# 限流计数（原子自增，跨 isolate 不会少计）。建表语句见 worker/migrations/0001_rate_limits.sql
+[[d1_databases]]
+binding = "RATE_DB"
+database_name = "song-studio-db"
+database_id = "a62aff89-7f77-4801-a6fd-431c19566107"
+
 # 可选：在 Cloudflare 控制台开通 R2 并创建 song-studio-audio 桶后，取消下面注释即可启用成曲永久归档
 # [[r2_buckets]]
 # binding = "AUDIO_BUCKET"

@@ -22,10 +22,12 @@
 
 **v1.12（Gemini 写词通道）**：Worker Secret 新增 `GEMINI_API_KEY`（可配 `GEMINI_BASE` / `GEMINI_MODEL` 覆盖地址与模型），`/api/lyrics` 改为按顺序试通道：**Gemini 反代（OpenAI 兼容 `/chat/completions`，默认 `https://ge.1211.cc.cd/v1` + `models/gemini-3.5-flash-lite`）→ Pollinations**，前一个 401/402/429 或返回失败自动落到下一个；Gemini 通道带 `max_tokens: 1500` 防跑飞，流式 SSE 协议不变（前端无感），`GET /api/health` 新增 `gemini` 字段。密钥只放 Worker Secret，不进前端、不进仓库。
 
+**v1.13（配额兜底 / 强一致限流版）**：日次数统计改走 Cloudflare **D1**（`[[d1_databases]]` binding `RATE_DB`，建表脚本 `worker/migrations/0001_rate_limits.sql`）——`INSERT … ON CONFLICT DO UPDATE SET n = n + 1 RETURNING n` 单条原子计数，多 isolate 同时打进来不再少计；`GET /api/health.rateLimitBackend` 会显示 `d1`，D1 没配或报错时自动退回 Upstash Redis → 内存 + KV。**失败退次数**：出歌失败/超时/用户取消、写词 502、语音试听 502 都把当天这次额度减 1（`refundTask` / `refundLimit`，只退一次），「12 次/天」不会再被瞬时故障吃掉；**ACE 瞬时故障自动重试一次**（免费 GPU 被占用/5xx，用任务里保存的原始请求重新排队，用户不用重新点）；任务接口返回统一过 `taskOut()`，不再把内部字段（IP、原始请求、日键）发给前端；前端补 `/api/metrics` 埋点（写词/出歌/语音/播放/下载/分享的成功与耗时，失败静默）；新增 MIT `LICENSE`，单测 68 个。
+
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。
-- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `HF_TOKEN`（免费 ACE-Step 引擎，已配好）或 `SUNO_API_KEY` / `LYRIA_API_KEY` 后自动一键出歌。配 `GEMINI_API_KEY` 后 AI 写词优先走 Gemini 反代（配 `POLLINATIONS_KEY` 作兜底并启用「🗣 语音试听」）；日限流为出歌 12 次 / 写词 40 次 / 语音试听 20 次（按 IP，按自然天重置；配置 Upstash Redis 后为跨 isolate 原子计数）。
+- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `HF_TOKEN`（免费 ACE-Step 引擎，已配好）或 `SUNO_API_KEY` / `LYRIA_API_KEY` 后自动一键出歌。配 `GEMINI_API_KEY` 后 AI 写词优先走 Gemini 反代（配 `POLLINATIONS_KEY` 作兜底并启用「🗣 语音试听」）；日限流为出歌 12 次 / 写词 40 次 / 语音试听 20 次（按 IP，按自然天重置；配置 D1 `RATE_DB` 后为跨 isolate 强一致原子计数，未配则 Upstash Redis → 内存 + KV，失败不阻断；生成失败/取消/上游 502 自动退次数）。
 - **歌词 MV 工坊（纯前端）**：Canvas 16:9 逐字点亮歌词预览（用成曲音频或本机音频驱动，无音频时按歌曲时长自动推演）；CCapture 固定帧率导出 MP4（含音轨，旧浏览器回退 WebM）；5 套 MV 动效主题；支持打点 / 粘贴 SRT·LRC 对齐歌词时间轴；免费 AI 为每句歌词生成分镜 + 即梦AI 提示词（失败时回退本地模板）；下载 SRT 字幕可直接导入剪映 / OpenFilm。
 - **免费做 MV 的组合**：剪映 + 妙音AI / 即梦AI（全程免费），或开源 MIT 的 [OpenFilm](https://github.com/openfilm/openfilm)（本地免费、逐字动画字幕，桌面版或 `npx skills add openfilm/openfilm`）。
 - **关于免费整首音频**：Cloudflare Workers AI 无音乐生成模型；Hugging Face 免费 Space 的匿名 API 受 ZeroGPU 时长/安全校验限制，但拿到一个 HF 账号 token（`X-HF-Authorization: Bearer ...`）后即可免费调用 ACE-Step Space 出带人声的整首歌（v1.5 已接好，公共 GPU 偶有排队）；更稳的免费方案仍是本机 GPU（ACE-Step-1.5 / YuE）。
@@ -77,6 +79,13 @@ npx wrangler secret put UPSTASH_REDIS_REST_URL      # 可选：跨 isolate 原�
 npx wrangler secret put UPSTASH_REDIS_REST_TOKEN    # 可选：与上一行配对，未配自动降级内存+KV
 ```
 
+限流用 D1 时需要先建库建表（只需做一次，之后 `deploy.sh` 照常发布）：
+
+```bash
+npx wrangler d1 create song-studio-db            # 把返回的 database_id 填进 worker/wrangler.toml 的 [[d1_databases]]
+npx wrangler d1 execute song-studio-db --remote --config worker/wrangler.toml --file worker/migrations/0001_rate_limits.sql
+```
+
 接口协议：
 
 - `GET /api/audio?u=<白名单音频地址>`：代理 `.hf.space` / Suno / Lyria 音频（转发 Range，回 CORS，校验音频 Content-Type，供跨域播放与 MV 录制）
@@ -88,7 +97,8 @@ npx wrangler secret put UPSTASH_REDIS_REST_TOKEN    # 可选：与上一行配�
   - 任务表优先存 KV（binding `TASKS_KV`，见 `worker/wrangler.toml`），没配 KV 时自动退回 isolate 内存 Map
 - `POST /api/task/:id/cancel`：把任务标为 `cancelled` 并停止轮询（ACE 远端已提交任务可能仍会跑完，结果不再保存）
 - `GET /api/file/:key`：读取 R2 永久归档音频（需在 Cloudflare 控制台开通 R2、创建 `song-studio-audio` 桶并取消 `worker/wrangler.toml` 里 `[[r2_buckets]]` 注释；未启用时出歌仍走临时代理链接，可在页面点「下载音频到本机」保存）
-- 限流：按 IP 每日 `generate` 12 次、`lyrics` 40 次，响应带 `X-RateLimit-*` 与 `Retry-After`
+- 限流：按 IP 每日 `generate` 12 次、`lyrics` 40 次、`tts` 20 次，响应带 `X-RateLimit-*` 与 `Retry-After`；出歌失败/超时/取消、写词或语音上游 502 会自动退掉当天这一次（重试不白耗额度）
+- `POST /api/metrics`：前端轻量埋点，`{ event, provider, ok, ms }`，`event` 只收 `generate / lyrics / tts / mv / play / download / share`（白名单外的返回 400），请求体上限 1KB，按天存 KV，不落 IP
 - `POST /api/lyrics`
   - 请求：`{ prompt }` → 响应 `{ text, model }`（失败时 502，前端会自动退回本地模板）
   - 相同 prompt 的写词结果按 SHA-256 缓存 24h（KV），命中返回 `X-Cache: HIT`
@@ -116,7 +126,7 @@ npx wrangler secret put UPSTASH_REDIS_REST_TOKEN    # 可选：与上一行配�
 
 ```bash
 bash scripts/build.sh       # 只打构建戳（index.html 资源 + worker 版本号）
-npm test                    # 57 个单测（worker 22 + frontend 35），CI 里是发布门禁
+npm test                    # 68 个单测（worker 33 + frontend 35），CI 里是发布门禁
 ./deploy.sh                 # 构建戳 → 部署 Worker → 推送 → 部署 Pages → 冒烟（不消耗 HF 额度）
 node scripts/smoke.mjs --generate   # 可选：真实跑一次完整异步出歌（会消耗 1 次日额度）
 node scripts/rollback.sh            # 一键回滚到上一个 Pages / Worker 版本

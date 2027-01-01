@@ -42,6 +42,22 @@
     return Object.assign({ 'Content-Type': 'application/json' }, AUTH_TOKEN ? { Authorization: 'Bearer ' + AUTH_TOKEN } : {});
   }
 
+  /** 轻量埋点：只报固定事件名，失败静默，绝不影响出歌 */
+  function report(event, extra) {
+    if (!API_BASE) return;
+    try {
+      const body = JSON.stringify({
+        event,
+        provider: extra && extra.provider,
+        ok: !!(extra && extra.ok),
+        ms: extra && extra.ms
+      });
+      fetch(API_BASE + '/api/metrics', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true
+      }).catch(() => {});
+    } catch { /* ignore */ }
+  }
+
   // 只有同源 Worker 代理出来的音频带 CORS 头，可以安全启用 crossOrigin 以捕获音轨
   function isCorsSafeAudioUrl(url, base) {
     return U.isCorsSafeAudioUrl(url, base || API_BASE, location.href);
@@ -255,6 +271,7 @@
         stopTts();
         btn.disabled = true;
         btn.textContent = '⏳ 生成中…';
+        const t0 = Date.now();
         try {
           const r = await fetch(API_BASE + '/api/tts', {
             method: 'POST', headers: apiHeaders(),
@@ -273,7 +290,9 @@
           $('ttsStop').hidden = false;
           await ttsAudio.play();
           toast('语音试听已就绪（朗读，非演唱）');
+          report('tts', { ok: true, ms: Date.now() - t0 });
         } catch (e) {
+          report('tts', { ok: false, ms: Date.now() - t0 });
           toast('语音试听失败：' + (e && e.message || e));
         } finally {
           btn.disabled = false;
@@ -357,6 +376,7 @@
     $('styles').addEventListener('click', queueDraft);
     checkHealth();
     $('downloadAudio').addEventListener('click', downloadAudio);
+    $('audio').addEventListener('play', () => report('play', { ok: true }));
     $('useSongMv').addEventListener('click', () => {
       $('mvUseSong').click();
       document.querySelector('.mv').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -468,9 +488,16 @@
   }
 
   async function aiLyrics(title, idea, styles, mood, voice, length, onDelta) {
-    const text = await askAI(buildLyricPrompt(title, idea, styles, mood, voice, length), onDelta);
-    if (text.length < 60) throw new Error('返回内容过短');
-    return text;
+    const t0 = Date.now();
+    try {
+      const text = await askAI(buildLyricPrompt(title, idea, styles, mood, voice, length), onDelta);
+      if (text.length < 60) throw new Error('返回内容过短');
+      report('lyrics', { ok: true, ms: Date.now() - t0 });
+      return text;
+    } catch (e) {
+      report('lyrics', { ok: false, ms: Date.now() - t0 });
+      throw e;
+    }
   }
 
   function extractParts(idea) {
@@ -717,6 +744,7 @@
     const cancel = $('cancelAudio');
     cancel.hidden = false;
     const t0 = Date.now();
+    let genOk = false, genProvider = '';
     let polling = false;
     const tick = () => {
       if (!polling) $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（免费引擎通常 10–40 秒）`;
@@ -736,6 +764,7 @@
         throw new Error(j.error || ('引擎返回 ' + res.status));
       }
       const data = await res.json();
+      genProvider = data.provider || '';
       let url = data.audioUrl || data.url;
       if (!url && data.taskId) {
         state.lastTaskId = data.taskId;
@@ -756,10 +785,12 @@
       saveSongs(); syncNextSteps();
       $('statusText').textContent = '出歌完成 · 可以直接试听';
       toast('出歌完成 🎧');
+      genOk = true;
     } finally {
       clearInterval(tickTimer);
       cancel.hidden = true;
       engineCtl = null;
+      report('generate', { provider: genProvider, ok: genOk, ms: Date.now() - t0 });
     }
   }
 
@@ -790,7 +821,9 @@
       a.href = URL.createObjectURL(blob); a.download = `${name}.${ext}`; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 8000);
       toast('已下载音频到本机（' + Math.round(blob.size / 1024) + ' KB）');
+      report('download', { ok: true });
     } catch (e) {
+      report('download', { ok: false });
       toast('浏览器拦住了下载，可点音频右键「另存为」');
     }
   }
@@ -1486,6 +1519,7 @@
         a.href = URL.createObjectURL(blob); a.download = title.replace(/[\\/:*?"<>|]/g, '') + '_分享图.png'; a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 8000);
         toast('分享图已下载，可直接发朋友圈 / 小红书 🖼');
+        report('share', { ok: true });
       }, 'image/png');
     }
   }
@@ -1502,6 +1536,7 @@
       '#AI写歌 #一语成歌 #歌词MV'
     ].join('\n');
     copy(text, '发文文案已复制，可直接粘到微头条 / 小红书');
+    report('share', { ok: true });
   }
 
   const SB_KEY = 'song_studio_storyboard';
