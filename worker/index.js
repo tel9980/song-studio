@@ -435,9 +435,9 @@ export default {
         const detail = (await up.text().catch(() => '')).slice(0, 200);
         return json({ error: '语音生成失败 HTTP ' + up.status + ' ' + detail }, 502);
       }
+      const buf = await up.arrayBuffer(); // 先取字节：缓存要写，响应也要用同一份
       if (env.TASKS_KV) {
         try {
-          const buf = await up.arrayBuffer();
           if (buf && buf.byteLength > 0) await env.TASKS_KV.put(ck, arrayToBase64(buf), { expirationTtl: TTS_CACHE_TTL });
         } catch { /* 缓存失败不影响试听 */ }
       }
@@ -448,7 +448,7 @@ export default {
       h.set('X-Request-Id', requestId);
       h.set('Access-Control-Allow-Origin', '*');
       h.set('X-RateLimit-Remaining', String(rl.remaining));
-      return new Response(up.body, { status: 200, headers: h });
+      return new Response(buf, { status: 200, headers: h });
     }
 
     if (url.pathname === '/api/generate' && request.method === 'POST') {

@@ -70,15 +70,20 @@ async function main() {
   ok('写词走带 Key 的 gen.pollinations.ai', lf.ok && typeof lfj.text === 'string' && lfj.text.length >= 20,
     'HTTP ' + lf.status + ' ' + JSON.stringify(lfj).slice(0, 160));
 
-  // TTS 语音试听
-  const tts = await fetch(BASE + '/api/tts', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: 'Hello world，这是一段语音试听。', voice: 'nova' })
-  });
-  const ttsBuf = Buffer.from(await tts.arrayBuffer());
-  ok('TTS 语音试听返回 MP3', tts.ok && /audio\//i.test(tts.headers.get('content-type') || '') && ttsBuf.length > 1000,
-    'HTTP ' + tts.status + ' ' + tts.headers.get('content-type') + ' ' + ttsBuf.length + 'B');
-  ok('TTS 响应带 X-Request-Id', !!tts.headers.get('x-request-id'), 'HTTP ' + tts.status);
+  // TTS 语音试听（用时间戳文本保证首次是 MISS，测到真实生成路径）
+  const ttsText = 'smoke-tts-' + Date.now() + ': Hello world，这是一段语音试听。';
+  let tts;
+  for (let i = 0; i < 4; i++) {
+    try { tts = await req(BASE + '/api/tts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: ttsText, voice: 'nova' })
+    }); if (tts.ok || tts.status === 400) break; } catch { /* 重试 */ }
+    await new Promise(r => setTimeout(r, 1200));
+  }
+  const ttsBuf = tts && tts.ok ? Buffer.from(await tts.arrayBuffer()) : Buffer.alloc(0);
+  ok('TTS 语音试听返回 MP3', !!tts && tts.ok && /audio\//i.test(tts.headers.get('content-type') || '') && ttsBuf.length > 1000,
+    !!tts ? 'HTTP ' + tts.status + ' ' + tts.headers.get('content-type') + ' ' + ttsBuf.length + 'B' : '请求失败');
+  ok('TTS 响应带 X-Request-Id', !!tts && !!tts.headers.get('x-request-id'), !!tts ? 'HTTP ' + tts.status : '请求失败');
 
   // TTS 缓存：同一 text+voice 第二次应命中 KV（不计次数、不调上游）
   // 本机代理对同 URL 的第二个请求偶发 400，重试；拿到有效响应才判缓存命中
@@ -86,7 +91,7 @@ async function main() {
   for (let i = 0; i < 4; i++) {
     try { tts2 = await req(BASE + '/api/tts', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Hello world，这是一段语音试听。', voice: 'nova' })
+      body: JSON.stringify({ text: ttsText, voice: 'nova' })
     }); if (tts2.ok || tts2.status === 400) break; } catch { /* 重试 */ }
     await new Promise(r => setTimeout(r, 1200));
   }
