@@ -1,6 +1,8 @@
-/* 一语成歌 · 离线缓存（只缓存本页面壳，联网优先，断网回退） */
-const CACHE = 'song-studio-v1.5';
-const ASSETS = ['./', './index.html', './app.js', './og.png'];
+/* 一语成歌 · 离线缓存（只缓存本页面壳，联网优先，断网回退）
+   版本号取自注册时的 sw.js?v=__BUILD__，发布脚本自动替换，无需手改这里 */
+const BUILD = new URL(self.location.href).searchParams.get('v') || 'dev';
+const CACHE = 'song-studio-' + BUILD;
+const ASSETS = ['./', './index.html?v=' + BUILD, './app.js?v=' + BUILD, './og.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(
@@ -27,6 +29,6 @@ self.addEventListener('fetch', e => {
       const copy = res.clone();
       if (res.ok) caches.open(CACHE).then(c => c.put(req, copy)).catch(() => {});
       return res;
-    }).catch(() => caches.match(req).then(r => r || caches.match('./index.html')))
+    }).catch(() => caches.match(req).then(r => r || caches.match('./index.html?v=' + BUILD) || caches.match('./index.html')))
   );
 });

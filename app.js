@@ -1,4 +1,4 @@
-/* 一语成歌 · 前端逻辑 v1.4（零依赖） */
+/* 一语成歌 · 前端逻辑 v1.6（零依赖） */
 (function () {
   'use strict';
 
@@ -21,6 +21,10 @@
   const API_BASE = (cfg.apiBase === undefined ? 'https://song-studio-api.tel9980-fb9.workers.dev' : cfg.apiBase || '').replace(/\/$/, '');
   const LYRIC_API = cfg.lyricApi || 'https://text.pollinations.ai/openai';
   const AI_MODELS = ['openai', 'openai-fast'];
+  const AUTH_TOKEN = cfg.token || '';
+  function apiHeaders() {
+    return Object.assign({ 'Content-Type': 'application/json' }, AUTH_TOKEN ? { Authorization: 'Bearer ' + AUTH_TOKEN } : {});
+  }
 
   function loadSongs() {
     try { return JSON.parse(localStorage.getItem('song_studio_songs') || '[]'); } catch { return []; }
@@ -93,6 +97,12 @@
       clearTimeout(timer);
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const d = await r.json();
+      if (d && d.auth && !AUTH_TOKEN) {
+        state.engineReady = false;
+        $('modeBadge').textContent = '需要访问口令';
+        $('statusText').textContent = '这个站点开启了访问口令，请联系站主获取';
+        return;
+      }
       if (d && (d.suno || d.lyria)) setEngineReady();
       else if (d && d.ace) setFreeReady();
       else setNeedKey();
@@ -167,9 +177,10 @@
           $('storyboard').innerHTML = '<div class="empty">歌词改过了，点「生成 MV 分镜脚本」重新生成 🎬</div>';
         }
         mvRefreshTimeline(); drawMv(0);
+        renderTlEditor();
       }, 250);
     });
-    $('length').addEventListener('change', () => { if (!mv.playing) { mvRefreshTimeline(); drawMv(0); } });
+    $('length').addEventListener('change', () => { if (!mv.playing) { mvRefreshTimeline(); renderTlEditor(); drawMv(0); } });
 
     $('expAll').addEventListener('click', exportAll);
     $('impAll').addEventListener('change', importAll);
@@ -178,14 +189,19 @@
     renderSongs();
     if (state.songs.length) loadSong(state.songs[0], true);
     checkHealth();
-    if ('serviceWorker' in navigator && /^https?:/.test(location.protocol)) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
-    }
+    $('downloadAudio').addEventListener('click', downloadAudio);
+    $('useSongMv').addEventListener('click', () => {
+      $('mvUseSong').click();
+      document.querySelector('.mv').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
   }
 
   /* ---------- 写词 ---------- */
   function buildLyricPrompt(title, idea, styles, mood, voice, length) {
-    const mins = length === 'short' ? '约1分钟，主歌1段+副歌1段+桥段+尾奏' : length === 'long' ? '约3分半，主歌2段+预副歌+副歌2段+桥段+尾奏' : '约2分半，主歌2段+预副歌+副歌2段+桥段+尾奏';
+    const mins = length === 'short' ? '约1分钟，主歌1段+副歌1段+尾奏' : length === 'long' ? '约3分半，主歌2段+预副歌+副歌2段+桥段+尾奏' : '约2分半，主歌2段+预副歌+副歌2段+桥段+尾奏';
+    const structure = length === 'short'
+      ? '[Intro]\n（一句简短氛围描述）\n\n[Verse 1]\n4–6句\n\n[Chorus]\n4–6句，要抓耳、点题，重复歌名或核心意象\n\n[Outro]\n2句收束余味'
+      : '[Intro]\n（一句简短氛围描述）\n\n[Verse 1]\n4–6句\n\n[Pre-Chorus]\n2–4句\n\n[Chorus]\n4–6句，要抓耳、点题，重复歌名或核心意象\n\n[Verse 2]\n4–6句\n\n[Chorus]\n4–6句\n\n[Bridge]\n2–4句，情绪转折\n\n[Outro]\n2–3句，收束余味';
     return [
       '你是专业的华语流行歌曲作词人。请根据下面的灵感写一首完整、可演唱的中文歌词。',
       '要求：句子口语自然、有画面感和情绪递进，押韵顺口，每句不超过18个字；不要解释、不要附注、不要给乐理说明。',
@@ -193,7 +209,7 @@
       `灵感：${idea.trim()}`,
       `曲风：${styles.join('、')}｜情绪：${mood}｜演唱：${voice}｜篇幅：${mins}`,
       '严格按以下结构输出，段落标签单独一行：',
-      '[Intro]\n（一句简短氛围描述）\n\n[Verse 1]\n4–6句\n\n[Pre-Chorus]\n2–4句\n\n[Chorus]\n4–6句，要抓耳、点题，重复歌名或核心意象\n\n[Verse 2]\n4–6句\n\n[Chorus]\n4–6句\n\n[Bridge]\n2–4句，情绪转折\n\n[Outro]\n2–3句，收束余味'
+      structure
     ].join('\n');
   }
 
@@ -215,7 +231,7 @@
     if (API_BASE) {
       try {
         const res = await fetchTimed(API_BASE + '/api/lyrics', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          method: 'POST', headers: apiHeaders(),
           body: JSON.stringify({ prompt: userPrompt })
         }, 20000);
         const d = await res.json().catch(() => null);
@@ -270,7 +286,7 @@
     return '写给' + pick(['那一夜', '还未说出口的话', '路过的风', '未来的自己'], seed);
   }
 
-  function buildLyrics(idea, title, style, mood, voice, seed) {
+  function buildLyrics(idea, title, style, mood, voice, seed, length) {
     const { images, feelings } = extractParts(idea);
     const img = (i) => images.length ? images[i % images.length] : pick(IMAGES, seed + i);
     const feel = (i) => feelings.length ? feelings[i % feelings.length] : pick(FEELINGS, seed + i);
@@ -313,16 +329,17 @@
     ];
 
     const tag = (name, lines) => `[${name}]\n${lines.join('\n')}`;
-    return [
+    const parts = [
       tag('Intro · ' + style + ' / ' + mood, ['（前奏渐入，' + pick(['钢琴', '木吉他', '合成器', '轻鼓点'], seed) + '铺底）']),
       tag('Verse 1', v1),
-      tag('Pre-Chorus', pre),
-      tag('Chorus', chorus),
-      tag('Verse 2', v2),
-      tag('Chorus', chorus),
-      tag('Bridge', bridge),
-      tag('Outro', outro)
-    ].join('\n\n');
+      tag('Chorus', chorus)
+    ];
+    if (length !== 'short') {
+      parts.splice(2, 0, tag('Pre-Chorus', pre));
+      parts.push(tag('Verse 2', v2), tag('Chorus', chorus), tag('Bridge', bridge));
+    }
+    parts.push(tag('Outro', outro));
+    return parts.join('\n\n');
   }
 
   function buildPrompt(title, idea, styles, mood, voice, length) {
@@ -357,11 +374,11 @@
         lyrics = await aiLyrics(title, idea, styles, mood, voice, length);
         source = 'ai';
       } catch (e) {
-        lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed);
+        lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed, length);
         toast('网络不太顺，先用本地模板写好了一版');
       }
     } else {
-      lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed);
+      lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed, length);
     }
     btn.disabled = false; btn.textContent = '✨ 生成歌词与歌曲方案';
 
@@ -375,6 +392,7 @@
     state.current = { id: Date.now(), title, idea, styles, mood, voice, length, lyrics, prompt, source, createdAt: new Date().toLocaleString('zh-CN') };
     $('nextSteps').hidden = false;
     syncNextSteps();
+    renderTlEditor();
     $('statusText').textContent = source === 'ai'
       ? 'AI 写完了一版 · 可以直接改，也可以接着做 MV'
       : '本地模板写好了 · 不联网也能用，可以点「换一版词」或直接改';
@@ -408,8 +426,12 @@
       state.engineReady = false; setNeedKey();
       toast('出歌要先配一次密钥（页面底部有步骤）');
     } else {
-      $('statusText').textContent = '歌词写好了 · 这次出歌没成功，可以稍后再试';
-      toast('出歌没成功，歌词还在 🎶');
+      const detail = msg.replace(/^Error:\s*/i, '').slice(0, 140);
+      $('statusText').textContent = '歌词写好了 · 出歌没成功：' + detail;
+      toast('出歌没成功，歌词还在', {
+        label: '重试出歌',
+        fn: () => { if (state.current) callEngine(state.current).catch(handleEngineError); }
+      });
     }
   }
 
@@ -419,14 +441,15 @@
     const cancel = $('cancelAudio');
     cancel.hidden = false;
     const t0 = Date.now();
+    let polling = false;
     const tick = () => {
-      $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（免费引擎通常 10–40 秒）`;
+      if (!polling) $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（免费引擎通常 10–40 秒）`;
     };
     tick();
     const tickTimer = setInterval(tick, 1000);
     try {
       const res = await fetch(API_BASE + '/api/generate', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+        method: 'POST', headers: apiHeaders(), signal,
         body: JSON.stringify({
           title: song.title, prompt: song.prompt, lyrics: song.lyrics,
           style: song.styles, mood: song.mood, voice: song.voice, length: song.length || $('length').value
@@ -439,13 +462,14 @@
       const data = await res.json();
       let url = data.audioUrl || data.url;
       if (!url && data.taskId) {
-        for (let i = 0; i < 40; i++) {
+        polling = true;
+        for (let i = 0; i < 90; i++) {
           await sleepAbort(3000, signal);
           const q = await fetch(`${API_BASE}/api/task/${encodeURIComponent(data.taskId)}`, { signal });
           const j = await q.json().catch(() => ({}));
-          if (j.audioUrl || j.url) { url = j.audioUrl || j.url; break; }
-          if (j.status === 'failed') throw new Error('出歌失败：' + (j.error || '引擎返回失败'));
-          tick();
+          if (j.status === 'succeeded' && (j.audioUrl || j.url)) { url = j.audioUrl || j.url; break; }
+          if (j.status === 'failed') throw new Error(j.error || '引擎返回失败');
+          $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（${j.status === 'queued' ? '排队中' : '生成中'}，免费引擎通常 10–40 秒）`;
         }
       }
       if (!url) throw new Error('还没拿到音频，请稍后再试');
@@ -455,6 +479,7 @@
       au.src = url;
       $('player').classList.add('show');
       song.audioUrl = url;
+      song.audioProvider = data.provider || 'ace';
       saveSongs(); syncNextSteps();
       $('statusText').textContent = '出歌完成 · 可以直接试听';
       toast('出歌完成 🎧');
@@ -479,6 +504,23 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 8000);
     if (okMsg) toast(okMsg);
   }
+  async function downloadAudio() {
+    const url = $('audio').src;
+    if (!url) return toast('还没有成曲可下载');
+    const name = ($('songTitle').value || 'song').replace(/[\\/:*?"<>|]/g, '');
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const blob = await r.blob();
+      const ext = /wav/i.test(blob.type) ? 'wav' : /mpeg|mp3/i.test(blob.type) ? 'mp3' : /ogg/i.test(blob.type) ? 'ogg' : 'audio';
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = `${name}.${ext}`; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 8000);
+      toast('已下载音频到本机（' + Math.round(blob.size / 1024) + ' KB）');
+    } catch (e) {
+      toast('浏览器拦住了下载，可点音频右键「另存为」');
+    }
+  }
   function fmtDate() {
     const d = new Date();
     return d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
@@ -498,8 +540,13 @@
         const seen = new Set(state.songs.map(s => s.id));
         let n = 0;
         for (const s of list) {
+          if (n >= 100) break; // 防止超大文件撑爆 localStorage
           if (!s || !s.title || seen.has(s.id)) continue;
-          state.songs.push(Object.assign({}, s)); seen.add(s.id); n++;
+          state.songs.push(Object.assign({}, s, {
+            title: String(s.title).slice(0, 100),
+            styles: Array.isArray(s.styles) ? s.styles.slice(0, 12) : [],
+            lyrics: String(s.lyrics || '').slice(0, 20000)
+          })); seen.add(s.id); n++;
         }
         saveSongs(); renderSongs();
         toast(n ? '导入了 ' + n + ' 首' : '没有新的歌（可能已经在了）');
@@ -526,6 +573,7 @@
   function loadSong(s, silent) {
     if (!s) return;
     state.current = s;
+    setFormFromSong(s);
     $('songTitle').value = s.title || '';
     $('prompt').value = s.prompt || '';
     $('lyrics').value = s.lyrics || '';
@@ -533,6 +581,7 @@
     showSource(s.source || 'template');
     mv.story = [];
     mvRefreshTimeline(); drawMv(0);
+    renderTlEditor();
     $('storyboard').innerHTML = '<div class="empty">歌词已更新，点「生成 MV 分镜脚本」🎬</div>';
     if (s.audioUrl) {
       $('audio').src = s.audioUrl;
@@ -547,6 +596,14 @@
       $('statusText').textContent = s.audioUrl ? '已载入《' + s.title + '》· 可直接试听' : '已载入《' + s.title + '》· 可以接着做 MV';
       toast('已载入《' + s.title + '》');
     }
+  }
+  function setFormFromSong(s) {
+    state.styles = new Set(Array.isArray(s.styles) && s.styles.length ? s.styles : ['华语流行']);
+    $('styles').querySelectorAll('.chip').forEach(el => el.classList.toggle('on', state.styles.has(el.dataset.s)));
+    if (s.mood && [...$('mood').options].some(o => o.value === s.mood)) $('mood').value = s.mood;
+    if (s.voice && [...$('voice').options].some(o => o.value === s.voice)) $('voice').value = s.voice;
+    if (s.length && [...$('length').options].some(o => o.value === s.length)) $('length').value = s.length;
+    $('title').value = ''; // 歌名输入框是「下一首的自定义歌名」，不回填
   }
 
   $('songList').addEventListener('click', e => {
@@ -614,6 +671,45 @@
     mv.duration = mvDuration();
     mv.lines = parseLyrics($('lyrics').value);
     mv.timeline = buildTimeline(mv.lines, mv.duration);
+    const ov = state.current && state.current.tlOverride;
+    if (Array.isArray(ov)) {
+      mv.timeline = mv.timeline.map((seg, i) => {
+        const o = ov[i]; if (!o) return seg;
+        const start = Math.max(0, Math.min(mv.duration - 0.2, Number(o.start) || seg.start));
+        const end = Math.max(start + 0.2, Math.min(mv.duration, Number(o.end) || seg.end));
+        return Object.assign({}, seg, { start, end });
+      });
+    }
+  }
+
+  function renderTlEditor() {
+    const box = $('tlEditor'); if (!box) return;
+    if (!mv.timeline.length) { box.innerHTML = '<div class="empty">还没有歌词行</div>'; return; }
+    box.innerHTML = mv.timeline.map((s, i) => `
+      <div class="tlrow"><span class="tlt" title="${esc(s.text)}">${i + 1}. ${esc(s.text)}</span>
+        <input type="number" step="0.1" min="0" max="${mv.duration}" value="${s.start.toFixed(1)}" data-tl="start" data-i="${i}" aria-label="起始秒">
+        <span class="tlunit">→</span>
+        <input type="number" step="0.1" min="0" max="${mv.duration}" value="${s.end.toFixed(1)}" data-tl="end" data-i="${i}" aria-label="结束秒">
+        <span class="tlunit">秒</span>
+      </div>`).join('');
+  }
+  function applyTlEditor() {
+    const ov = [];
+    $('tlEditor').querySelectorAll('input[data-tl]').forEach(inp => {
+      const i = Number(inp.dataset.i);
+      if (!ov[i]) ov[i] = {};
+      ov[i][inp.dataset.tl] = Number(inp.value);
+    });
+    if (state.current) { state.current.tlOverride = ov; saveSongs(); }
+    mvRefreshTimeline();
+    if (mv.story.length) mv.story.forEach((s, i) => { if (mv.timeline[i]) { s.start = mv.timeline[i].start; s.end = mv.timeline[i].end; } });
+    renderTlEditor(); drawMv(0);
+    toast('时间轴已应用，字幕和 MV 同步更新');
+  }
+  function resetTlEditor() {
+    if (state.current) { delete state.current.tlOverride; saveSongs(); }
+    mvRefreshTimeline(); renderTlEditor(); drawMv(0);
+    toast('已恢复按字数自动分配时间');
   }
 
   function mvStopLoop() {
@@ -783,23 +879,31 @@
       </div>`).join('');
   }
 
-  function playThrough() {
+  function playThrough(onProgress) {
     return new Promise(resolve => {
       const a = $('mvAudio');
       mvRefreshTimeline();
       let done = false;
-      const finish = () => { if (done) return; done = true; resolve(); };
+      const finish = () => { if (done) return; done = true; mv._stopPlay = null; resolve(); };
+      mv._stopPlay = finish;
+      const total = Math.max(1, (mvHasAudioSrc() && isFinite(a.duration) && a.duration > 0) ? a.duration : mv.duration);
+      const t0 = performance.now();
+      const prog = setInterval(() => {
+        const p = mvHasAudioSrc() && !a.paused ? a.currentTime : (performance.now() - t0) / 1000;
+        if (onProgress) onProgress(Math.min(1, p / total), Math.min(total, p), total);
+      }, 250);
+      const end = () => { clearInterval(prog); finish(); };
       if (mvHasAudioSrc()) {
         a.currentTime = 0;
-        const onEnd = () => { a.removeEventListener('ended', onEnd); finish(); };
+        const onEnd = () => { a.removeEventListener('ended', onEnd); end(); };
         a.addEventListener('ended', onEnd);
         mvEnsureLoop();
-        a.play().catch(() => { a.removeEventListener('ended', onEnd); finish(); });
-        setTimeout(() => { a.removeEventListener('ended', onEnd); finish(); }, (mv.duration + 8) * 1000);
+        a.play().catch(() => { a.removeEventListener('ended', onEnd); end(); });
+        setTimeout(() => { a.removeEventListener('ended', onEnd); end(); }, (total + 6) * 1000);
       } else {
         mv.simStart = performance.now();
         mvEnsureLoop();
-        const iv = setInterval(() => { if (!mv.playing) { clearInterval(iv); finish(); } }, 200);
+        const iv = setInterval(() => { if (!mv.playing) { clearInterval(iv); end(); } }, 200);
       }
     });
   }
@@ -823,8 +927,15 @@
     if (!mimeType) return toast('浏览器不支持视频导出，请改用下载字幕 + 剪映');
     const chunks = [];
     const rec = new MediaRecorder(stream, { mimeType });
+    mv.recCancelled = false;
     rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
     rec.onstop = () => {
+      stream.getTracks().forEach(t => t.stop());
+      mvStopLoop();
+      if (!a.paused) a.pause();
+      $('mvRec').disabled = false; $('mvRec').textContent = '⏺ 录制导出 WebM';
+      $('mvRecCancel').hidden = true; $('mvRecProgress').hidden = true;
+      if (mv.recCancelled) return toast('已停止录制（前面的片段已保存）');
       const blob = new Blob(chunks, { type: 'video/webm' });
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
@@ -832,12 +943,15 @@
       link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 8000);
       toast(hasAudio ? 'MV 录制完成 🎬（含音轨）' : 'MV 录制完成 🎬（无声，可在剪映配乐）');
     };
-    const btn = $('mvRec');
-    btn.disabled = true; btn.textContent = '录制中…';
+    $('mvRec').disabled = true; $('mvRec').textContent = '录制中…';
+    $('mvRecCancel').hidden = false; $('mvRecProgress').hidden = false;
+    $('mvRecText').textContent = '录制中… 0.0 / 0.0 秒'; $('mvRecBar').style.width = '0%';
     rec.start();
-    await playThrough();
+    await playThrough((p, cur, total) => {
+      $('mvRecText').textContent = `录制中… ${cur.toFixed(1)} / ${total.toFixed(1)} 秒（${Math.round(p * 100)}%）`;
+      $('mvRecBar').style.width = Math.round(p * 100) + '%';
+    });
     if (rec.state !== 'inactive') rec.stop();
-    btn.disabled = false; btn.textContent = '⏺ 录制导出 WebM';
   }
 
   function downloadSrt() {
@@ -853,30 +967,49 @@
     copy(mv.story.map((s, i) => `${i + 1}. ${s.text}\n画面：${s.scene}\n即梦提示词：${s.prompt}`).join('\n\n'), '分镜脚本已复制');
   }
 
+  const SB_KEY = 'song_studio_storyboard';
+  function loadSbCache() { try { return JSON.parse(localStorage.getItem(SB_KEY) || '{}'); } catch (e) { return {}; } }
+  function saveSbCache(c) {
+    try {
+      const keys = Object.keys(c);
+      if (keys.length > 300) keys.slice(0, keys.length - 300).forEach(k => delete c[k]);
+      localStorage.setItem(SB_KEY, JSON.stringify(c));
+    } catch (e) { /* 空间满则忽略 */ }
+  }
+  function sbKey(text, style) { return style + '|' + text; }
+
   async function makeStoryboard() {
     mvRefreshTimeline();
     if (!mv.lines.length) return toast('先写好歌词再来 🎬');
     const btn = $('mvStory');
     const styleName = $('mvStyle').value || '电影感写实';
     btn.disabled = true; btn.textContent = '生成中…';
-    let tl;
-    try { tl = await aiStoryboard(mv.lines, styleName); }
-    catch (e) {
-      tl = localStoryboard(mv.lines, styleName);
-      toast('分镜先用本地模板排了一版（网络不太顺）');
+    const base = localStoryboard(mv.lines, styleName);
+    const cache = loadSbCache();
+    const missing = mv.lines.filter(l => !cache[sbKey(l.text, styleName)]);
+    let aiFailed = false;
+    if (missing.length) {
+      try {
+        const got = await aiStoryboard(missing, styleName);
+        got.forEach((g, i) => {
+          if (g && g.scene && g.prompt) cache[sbKey(missing[i].text, styleName)] = { scene: g.scene, prompt: g.prompt };
+        });
+        saveSbCache(cache);
+      } catch (e) { aiFailed = true; }
     }
-    tl = tl.map((x, i) => Object.assign({}, x, {
+    const tl = base.map((x, i) => Object.assign({}, x, cache[sbKey(mv.lines[i].text, styleName)] || {}, {
       start: mv.timeline[i]?.start ?? 0,
       end: mv.timeline[i]?.end ?? 0
     }));
     renderStoryboard(tl);
     btn.disabled = false; btn.textContent = '🎬 生成 MV 分镜脚本';
-    toast('分镜已生成，可复制提示词去即梦AI');
+    toast(aiFailed ? '分镜先用本地模板排了一版（网络不太顺）' : '分镜已生成，可复制提示词去即梦AI');
   }
 
   function initMv() {
     mvRefreshTimeline();
     drawMv(0);
+    renderTlEditor();
     const a = $('mvAudio');
     a.addEventListener('play', () => { mvRefreshTimeline(); mvEnsureLoop(); });
     a.addEventListener('pause', () => { mvStopLoop(); });
@@ -885,7 +1018,7 @@
 
     $('mvUseSong').addEventListener('click', () => {
       const url = state.current && state.current.audioUrl;
-      if (!url) return toast('还没有成曲音频：配好密钥出歌后这里就能用，也可以选本机音频');
+      if (!url) return toast('还没有成曲音频：写好词自动出歌后这里就能用，也可以选本机音频');
       if (url.startsWith(API_BASE + '/api/audio')) a.crossOrigin = 'anonymous';
       else a.removeAttribute('crossorigin');
       a.src = url; a.load(); mvRefreshTimeline();
@@ -904,9 +1037,16 @@
       }
     });
     $('mvRec').addEventListener('click', recordMv);
+    $('mvRecCancel').addEventListener('click', () => {
+      mv.recCancelled = true;
+      if (mv._stopPlay) mv._stopPlay();
+      if ($('mvAudio').paused === false) $('mvAudio').pause();
+    });
     $('mvStory').addEventListener('click', makeStoryboard);
     $('mvSrt').addEventListener('click', downloadSrt);
     $('mvCopyStory').addEventListener('click', copyStory);
+    $('tlApply').addEventListener('click', applyTlEditor);
+    $('tlReset').addEventListener('click', resetTlEditor);
     $('storyboard').addEventListener('click', e => {
       const el = e.target.closest('[data-copy]'); if (!el) return;
       const s = mv.story[Number(el.dataset.copy)];

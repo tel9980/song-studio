@@ -1,0 +1,71 @@
+#!/usr/bin/env node
+// 一语成歌 · Worker 冒烟测试（不消耗 HF 出歌额度；--generate 才实测异步出歌）
+// 本机走代理时 TLS 由代理中间证书签发，仅本测试脚本放宽校验；生产 Worker 不受影响
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+const BASE = process.env.API_BASE || 'https://song-studio-api.tel9980-fb9.workers.dev';
+const SITE = process.env.SITE || 'https://mc.1211.cc.cd';
+let fail = 0;
+const ok = (name, cond, extra = '') => {
+  console.log(`${cond ? '✅' : '❌'} ${name}${extra ? ' — ' + extra : ''}`);
+  if (!cond) fail++;
+};
+
+async function main() {
+  const waitBuild = process.argv.indexOf('--wait-build');
+  if (waitBuild >= 0) {
+    const build = process.argv[waitBuild + 1];
+    let ready = false;
+    for (let i = 0; i < 30; i++) {
+      try {
+        const r = await fetch(SITE + '/?_=' + Date.now());
+        if (r.status === 200 && (await r.text()).includes('?v=' + build)) { ready = true; break; }
+      } catch (e) { /* 重试 */ }
+      await new Promise(r => setTimeout(r, 10000));
+    }
+    ok('站点已更新到新构建戳 ' + build, ready);
+    if (!ready) { process.exit(1); }
+  }
+  const h = await fetch(BASE + '/api/health');
+  const health = await h.json();
+  ok('health 200', h.status === 200 && health.ok === true, JSON.stringify(health));
+  ok(' ACE 引擎就绪', health.ace === true && health.kv === true);
+  ok('日限流配置存在', !!health.limits && health.limits.generate > 0, JSON.stringify(health.limits));
+  const rl = await fetch(BASE + '/api/lyrics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  ok('限流已生效（带 X-RateLimit-Remaining）', rl.headers.get('x-ratelimit-remaining') !== null, 'HTTP ' + rl.status);
+
+  const bad = await fetch(BASE + '/api/audio?u=https://evil.example/a.mp3');
+  ok('音频代理白名单拦截', bad.status === 400, 'HTTP ' + bad.status);
+
+  const miss = await fetch(BASE + '/api/task/does-not-exist');
+  ok('不存在任务返回 404', miss.status === 404, 'HTTP ' + miss.status);
+
+  const site = await fetch(SITE + '/');
+  const html = await site.text();
+  ok('站点可访问且为 v1.6', site.status === 200 && html.includes('v1.6'), 'HTTP ' + site.status);
+
+  if (process.argv.includes('--generate')) {
+    const body = {
+      title: '冒烟测试', prompt: 'smoke test', lyrics: '[Verse 1]\n今天的风很轻\n吹过安静的街',
+      style: ['华语流行'], mood: '温柔', voice: '自然女声', length: 'short'
+    };
+    const g = await fetch(BASE + '/api/generate', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    const gj = await g.json();
+    ok('异步出歌返回 202 + taskId', g.status === 202 && !!gj.taskId, JSON.stringify(gj));
+    if (gj.taskId) {
+      let done = false;
+      for (let i = 0; i < 60; i++) {
+        await new Promise(r => setTimeout(r, 4000));
+        const q = await fetch(BASE + '/api/task/' + encodeURIComponent(gj.taskId));
+        const qj = await q.json();
+        if (qj.status === 'succeeded') { ok('任务拿到音频', !!qj.audioUrl, qj.audioUrl); done = true; break; }
+        if (qj.status === 'failed') { ok('任务失败原因可读', false, qj.error); done = true; break; }
+      }
+      if (!done) ok('任务在 4 分钟内完成', false, '超时');
+    }
+  }
+  console.log(fail ? `\n${fail} 项未通过` : '\n全部通过');
+  process.exit(fail ? 1 : 0);
+}
+main().catch(e => { console.error('❌ 冒烟测试异常', e); process.exit(1); });
