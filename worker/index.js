@@ -1,5 +1,5 @@
 /**
- * 一语成歌 · 音频引擎 Worker（v1.6）
+ * 一语成歌 · 音频引擎 Worker（v1.7）
  * 协议：
  *   GET  /api/health                  -> {ok, service, suno, lyria, ace, kv, r2, auth, limits}
  *   GET  /api/file/:key               -> 从 R2 读取永久归档音频（启用 R2 后）
@@ -78,6 +78,19 @@ async function taskGet(env, id) {
     } catch { /* 落到内存 */ }
   }
   return MEM.get('task:' + id) || null;
+}
+/* 取消标记独立于任务记录：避免 KV 最终一致 / 多 isolate 下 acePoll 把 cancelled 覆盖回 failed */
+async function isCancelled(env, id) {
+  if (env && env.TASKS_KV) {
+    try { if (await env.TASKS_KV.get('cancel:' + id)) return true; } catch { /* 落到内存 */ }
+  }
+  return MEM.get('cancel:' + id) === true;
+}
+async function markCancelled(env, id) {
+  MEM.set('cancel:' + id, true);
+  if (env && env.TASKS_KV) {
+    try { await env.TASKS_KV.put('cancel:' + id, '1', { expirationTtl: 3600 }); } catch { /* 内存标记仍生效 */ }
+  }
 }
 
 async function lyricCacheKey(prompt) {
@@ -397,10 +410,17 @@ export default {
       const id = decodeURIComponent(m[1]);
       const t = await taskGet(env, id);
       if (!t) return json({ status: 'failed', error: '任务不存在或已过期' }, 404);
-      if (t.status === 'cancelled') return json(t);
+      if (t.status === 'cancelled' || await isCancelled(env, id)) {
+        if (t.status !== 'cancelled') { t.status = 'cancelled'; t.error = '已取消等待'; await taskSet(env, id, t); }
+        return json(t);
+      }
       if (t.status === 'running' && t.provider === 'ace') {
         try {
           const remoteUrl = await acePoll(env, t);
+          if (await isCancelled(env, id)) {
+            t.status = 'cancelled'; t.error = '已取消等待'; await taskSet(env, id, t);
+            return json(t);
+          }
           if (remoteUrl) {
             t.status = 'succeeded';
             t.audioUrl = (await archiveAudio(env, id, remoteUrl, url.origin)) || toProxyUrl(remoteUrl, url.origin);
@@ -413,6 +433,10 @@ export default {
             await taskSet(env, id, t);
           }
         } catch (e) {
+          if (await isCancelled(env, id)) {
+            t.status = 'cancelled'; t.error = '已取消等待'; await taskSet(env, id, t);
+            return json(t);
+          }
           t.status = 'failed';
           t.error = String(e.message || e);
           await taskSet(env, id, t);
@@ -446,6 +470,7 @@ export default {
       if (t.status === 'running' || t.status === 'queued') {
         t.status = 'cancelled';
         t.error = '已取消等待';
+        await markCancelled(env, id);
         await taskSet(env, id, t);
       }
       return json({ status: t.status, note: '已停止轮询；ACE 远端任务可能仍会跑完，但结果不再保存' });
