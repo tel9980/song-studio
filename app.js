@@ -553,6 +553,16 @@
       .forEach(id => { const el = $(id); if (el) { el.addEventListener('input', queueDraft); el.addEventListener('change', queueDraft); } });
     $('styles').addEventListener('click', queueDraft);
     checkHealth();
+    // 断网 / 恢复网络：说清楚哪些还能用（写词自动本地模板、MV 和字幕照常）
+    window.addEventListener('offline', () => {
+      setOffline();
+      toast('已离线：写词会自动用本地模板，MV 和字幕照常；出歌要等联网');
+    });
+    window.addEventListener('online', () => {
+      toast('网络回来了');
+      checkHealth();
+    });
+    if (!navigator.onLine) setOffline();
     $('downloadAudio').addEventListener('click', downloadAudio);
     $('audio').addEventListener('play', () => report('play', { ok: true }));
     $('useSongMv').addEventListener('click', () => {
@@ -1021,6 +1031,8 @@
   function exportAll() {
     const data = { app: 'song-studio', version: 1, exportedAt: new Date().toISOString(), songs: state.songs };
     download('song-studio-backup-' + fmtDate() + '.json', JSON.stringify(data, null, 2), '已导出备份（' + state.songs.length + ' 首）');
+    try { localStorage.setItem(BACKUP_KEY, String(Date.now())); } catch { /* ignore */ }
+    updateBackupHint();
   }
   function importAll(e) {
     const f = e.target.files && e.target.files[0]; if (!f) return;
@@ -1053,7 +1065,7 @@
 
   function renderSongs() {
     const box = $('songList');
-    if (!state.songs.length) { box.innerHTML = '<div class="empty">还没有作品，先写第一首吧 🎶</div>'; return; }
+    if (!state.songs.length) { box.innerHTML = '<div class="empty">还没有作品，先写第一首吧 🎶</div>'; updateBackupHint(); return; }
     box.innerHTML = state.songs.map((s, i) =>
       `<div class="songitem"><div><b>🎵 ${esc(s.title)}</b><span>${esc(s.createdAt)} · ${esc((s.styles || []).join('/'))} · ${esc(s.mood || '')}</span></div>
        <div style="display:flex;gap:6px;flex:none">
@@ -1061,6 +1073,23 @@
          <button class="btn btn-ghost" data-load="${i}">载入</button>
          <button class="btn btn-ghost" data-del="${i}">删除</button>
        </div></div>`).join('');
+    updateBackupHint();
+  }
+
+  /* 备份提醒：作品只在浏览器里，攒到 3 首且 30 天没备份就提醒一次 */
+  const BACKUP_KEY = 'ss:lastBackup';
+  function backupDue() {
+    try {
+      const t = Number(localStorage.getItem(BACKUP_KEY)) || 0;
+      return Date.now() - t > 30 * 86400000;
+    } catch { return true; }
+  }
+  function updateBackupHint() {
+    const el = $('backupHint'); if (!el) return;
+    const n = state.songs.length;
+    const show = n >= 3 && backupDue();
+    el.hidden = !show;
+    if (show) el.textContent = `💾 已有 ${n} 首作品只存在这台设备，清浏览器数据或换设备会丢 —— 点上面的「导出备份」存一份（30 天提醒一次）`;
   }
 
   function loadSong(s, silent) {
