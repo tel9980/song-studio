@@ -25,8 +25,16 @@ async function main() {
     ok('站点已更新到新构建戳 ' + build, ready);
     if (!ready) { process.exit(1); }
   }
-  const h = await fetch(BASE + '/api/health?_=' + Date.now());
-  const health = await h.json();
+  let h, health;
+  for (let i = 0; i < 5; i++) {
+    try {
+      h = await fetch(BASE + '/api/health?_=' + Date.now());
+      health = await h.json();
+      if (h.status === 200 && health.ok) break;
+    } catch { /* 代理偶发抖动，重试 */ }
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  if (!health) throw new Error('health 请求失败（代理抖动）');
   ok('health 200', h.status === 200 && health.ok === true, JSON.stringify(health));
   ok(' ACE 引擎就绪', health.ace === true && health.kv === true);
   ok('日限流配置存在', !!health.limits && health.limits.generate > 0, JSON.stringify(health.limits));
@@ -38,10 +46,26 @@ async function main() {
 
   const miss = await fetch(BASE + '/api/task/does-not-exist');
   ok('不存在任务返回 404', miss.status === 404, 'HTTP ' + miss.status);
+  const cancelMiss = await fetch(BASE + '/api/task/does-not-exist/cancel', { method: 'POST' });
+  ok('取消接口存在（未知任务 404）', cancelMiss.status === 404, 'HTTP ' + cancelMiss.status);
 
   const site = await fetch(SITE + '/');
   const html = await site.text();
-  ok('站点可访问且为 v1.6', site.status === 200 && html.includes('v1.6'), 'HTTP ' + site.status);
+  ok('站点可访问且为 v1.7', site.status === 200 && html.includes('v1.7'), 'HTTP ' + site.status);
+
+  // 写词缓存：同一 prompt 两次请求，第二次应命中 KV（上游限流时跳过，不算失败）
+  const lp = 'smoke-cache-check-20270101: 写一句关于雨夜的歌词';
+  const l1 = await fetch(BASE + '/api/lyrics', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: lp })
+  });
+  if (l1.ok) {
+    const l2 = await fetch(BASE + '/api/lyrics', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: lp })
+    });
+    ok('写词结果命中 KV 缓存', l2.headers.get('x-cache') === 'HIT', 'HTTP ' + l2.status);
+  } else {
+    console.log('ℹ️ 写词上游暂不可用，跳过缓存检查（HTTP ' + l1.status + '）');
+  }
 
   if (process.argv.includes('--generate')) {
     const body = {

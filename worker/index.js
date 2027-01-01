@@ -233,7 +233,7 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.6',
+        version: '1.7',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,

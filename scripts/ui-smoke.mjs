@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const PW = process.env.PLAYWRIGHT_CORE || '/workspace/cf-md-notes/node_modules/playwright-core';
 const { chromium } = require(PW);
-const CHROME = process.env.CHROME_PATH || '/root/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome';
+const CHROME = process.env.CHROME_PATH || '/root/.cache/ms-playwright/chromium_headless_shell-1148/chrome-linux/headless_shell';
 const SITE = process.env.SITE || 'https://mc.1211.cc.cd';
 process.env.NODE_USE_ENV_PROXY = '1';
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
