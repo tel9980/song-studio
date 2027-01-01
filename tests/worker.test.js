@@ -346,3 +346,94 @@ describe('checkGlobalLimit / refundGlobalLimit（v1.14 全站总名额）', () =
     expect((await fn(env, 'generate', '2027-01-01')).ok).toBe(true);
   });
 });
+
+// ---- v1.17：/api/quota 与 /api/share 背后的纯函数 ----
+const QUOTA_DEPS = {
+  isoDay: () => '2027-01-01',
+  rateKey: (day, kind, ip) => `rl:${day}:${kind}:${ip}`,
+  RL_MEM: new Map()
+};
+
+describe('peekLimit（只读已用次数）', () => {
+  it('优先读 D1 的 rate_limits 行', async () => {
+    const fn = loadWorkerFn('peekLimit', fetch, QUOTA_DEPS);
+    const env = {
+      RATE_DB: {
+        prepare: () => ({ bind: () => ({ first: async () => ({ n: 3 }) }) })
+      }
+    };
+    expect(await fn(env, 'generate', '1.2.3.4')).toBe(3);
+  });
+
+  it('D1 查询报错时回落到内存计数', async () => {
+    const mem = new Map([['rl:2027-01-01:generate:1.2.3.4', { day: '2027-01-01', count: 5 }]]);
+    const fn = loadWorkerFn('peekLimit', fetch, { ...QUOTA_DEPS, RL_MEM: mem });
+    const env = { RATE_DB: { prepare: () => ({ bind: () => ({ first: async () => { throw new Error('d1 down'); } }) }) } };
+    expect(await fn(env, 'generate', '1.2.3.4')).toBe(5);
+  });
+
+  it('内存里是昨天的计数就按 0 算', async () => {
+    const mem = new Map([['rl:2027-01-01:generate:1.2.3.4', { day: '2026-12-31', count: 9 }]]);
+    const fn = loadWorkerFn('peekLimit', fetch, { ...QUOTA_DEPS, RL_MEM: mem });
+    expect(await fn({}, 'generate', '1.2.3.4')).toBe(0);
+  });
+
+  it('没有 D1/内存时读 KV', async () => {
+    const fn = loadWorkerFn('peekLimit', fetch, { ...QUOTA_DEPS, RL_MEM: new Map() });
+    const env = { TASKS_KV: { get: async () => '7' } };
+    expect(await fn(env, 'lyrics', '1.2.3.4')).toBe(7);
+  });
+});
+
+describe('parseRange', () => {
+  it('普通区间', () => {
+    const fn = loadWorkerFn('parseRange');
+    expect(fn('bytes=0-99', 200)).toEqual({ start: 0, end: 99 });
+  });
+  it('后缀区间取最后 N 字节', () => {
+    const fn = loadWorkerFn('parseRange');
+    expect(fn('bytes=-50', 200)).toEqual({ start: 150, end: 199 });
+  });
+  it('没有总长度就退回全量 200', () => {
+    const fn = loadWorkerFn('parseRange');
+    expect(fn('bytes=0-10', 0)).toBe(null);
+    expect(fn('', 100)).toBe(null);
+  });
+  it('越界区间判为 invalid', () => {
+    const fn = loadWorkerFn('parseRange');
+    expect(fn('bytes=500-', 200)).toBe('invalid');
+  });
+});
+
+describe('sharePayload', () => {
+  it('缺标题或歌词返回 null', () => {
+    const fn = loadWorkerFn('sharePayload');
+    expect(fn({ title: 'x' })).toBe(null);
+    expect(fn({ lyrics: 'x' })).toBe(null);
+  });
+  it('只接受 https 音频链接，非 https 清空', () => {
+    const fn = loadWorkerFn('sharePayload');
+    expect(fn({ title: 't', lyrics: 'l', audioUrl: 'javascript:alert(1)' }).audioUrl).toBe('');
+    expect(fn({ title: 't', lyrics: 'l', audioUrl: 'https://a.example/x.mp3' }).audioUrl).toBe('https://a.example/x.mp3');
+  });
+  it('风格最多留 6 个、歌词截到 5000 字', () => {
+    const fn = loadWorkerFn('sharePayload');
+    const out = fn({ title: 't', lyrics: 'a'.repeat(6000), styles: ['1', '2', '3', '4', '5', '6', '7', '8'] });
+    expect(out.styles).toHaveLength(6);
+    expect(out.lyrics.length).toBe(5000);
+  });
+});
+
+describe('shareIdOk', () => {
+  it('接受正常短 id', () => {
+    const fn = loadWorkerFn('shareIdOk');
+    expect(fn('a1B2c3D4')).toBe(true);
+    expect(fn('ab_12')).toBe(true);
+  });
+  it('拒绝路径穿越和过长 id', () => {
+    const fn = loadWorkerFn('shareIdOk');
+    expect(fn('../etc')).toBe(false);
+    expect(fn('abc')).toBe(false);
+    expect(fn('a'.repeat(33))).toBe(false);
+  });
+});

@@ -3,6 +3,7 @@
 const BUILD = new URL(self.location.href).searchParams.get('v') || 'dev';
 const CACHE = 'song-studio-' + BUILD;
 // ccapture（114KB）不预缓存：只有点「导出 MP4」时才按需加载，不该占用首屏和缓存配额
+// 首次真正用到时会被下面的 fetch 处理器按「联网优先」顺手存进缓存，第二次离线也能导出
 const ASSETS = ['./', './index.html?v=' + BUILD, './app.js?v=' + BUILD, './lib/song-utils.js?v=' + BUILD,
   './manifest.json', './icons/icon-192.png', './og.png'];
 

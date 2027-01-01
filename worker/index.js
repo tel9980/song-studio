@@ -39,6 +39,9 @@ const METRIC_EVENTS = new Set(['generate', 'lyrics', 'tts', 'mv', 'play', 'downl
 const ACE_TIMEOUT_MS = 240000; // ACE 排队 + 生成总时限
 const LYRIC_CACHE_TTL = 86400; // 写词结果缓存 24 小时，减少 Pollinations 429
 const TTS_CACHE_TTL = 86400; // 语音试听结果缓存 24 小时，同文本不再计费
+const AUDIO_KV_TTL = 30 * 86400; // 没开 R2 时成曲存 KV 的保留天数
+const AUDIO_KV_MAX = 8 * 1024 * 1024; // 单首超过 8MB 不进 KV（base64 后仍远低于 25MB 上限）
+const SHARE_TTL = 30 * 86400; // 分享链接保留 30 天
 const POLLINATIONS_BASE = 'https://gen.pollinations.ai';
 const TTS_VOICES = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'];
 
@@ -209,6 +212,32 @@ async function refundLimit(env, kind, ip, day) {
     } catch { /* ignore */ }
   }
   return done;
+}
+
+/** 只读当天已用次数（不 +1），给 /api/quota 展示用；读不到按 0 算（偏保守） */
+async function peekLimit(env, kind, ip) {
+  const day = isoDay();
+  const key = rateKey(day, kind, ip);
+  if (env && env.RATE_DB && typeof env.RATE_DB.prepare === 'function') {
+    try {
+      const row = await env.RATE_DB.prepare('SELECT n FROM rate_limits WHERE k = ?').bind(key).first();
+      return row ? (Number(row.n) || 0) : 0;
+    } catch { /* 落到后面的后端 */ }
+  }
+  const rbase = String((env && env.UPSTASH_REDIS_REST_URL) || '').replace(/\/$/, '');
+  const rtoken = env && env.UPSTASH_REDIS_REST_TOKEN;
+  if (rbase && rtoken) {
+    try {
+      const r = await fetch(rbase + '/get/' + encodeURIComponent(key), { headers: { Authorization: 'Bearer ' + rtoken } });
+      if (r.ok) { const j = await r.json(); return Number(j && j.result) || 0; }
+    } catch { /* ignore */ }
+  }
+  const m = RL_MEM.get(key);
+  if (m && m.day === day) return m.count;
+  if (env && env.TASKS_KV) {
+    try { return Number(await env.TASKS_KV.get(key)) || 0; } catch { /* ignore */ }
+  }
+  return 0;
 }
 
 async function checkLimit(env, kind, ip) {
@@ -388,9 +417,14 @@ function base64ToArray(b64) {
 
 /* ---------- 可选 R2 成曲永久归档（配置 AUDIO_BUCKET 绑定后自动启用）----------
  * 流式管道：直接把上游响应体 pipe 到 R2，不先全量下载到内存。
- * 大文件（3 分钟歌曲可达 20-30MB）不会再占满 Worker 内存。 */
+ * 大文件（3 分钟歌曲可达 20-30MB）不会再占满 Worker 内存。
+ * 没开 R2（免费额度常见）时退到 KV：base64 存 30 天，单首上限 8MB，
+ * 让用户换设备 / 隔天回来还能播自己的歌。 */
 async function archiveAudio(env, id, rawUrl, origin) {
-  if (!env || !env.AUDIO_BUCKET || !/^https:/i.test(rawUrl || '')) return null;
+  if (!env || !/^https:/i.test(rawUrl || '')) return null;
+  const useR2 = !!env.AUDIO_BUCKET;
+  const useKv = !useR2 && !!env.TASKS_KV;
+  if (!useR2 && !useKv) return null;
   let r;
   try {
     r = await fetch(rawUrl, { signal: AbortSignal.timeout(120000) });
@@ -400,10 +434,18 @@ async function archiveAudio(env, id, rawUrl, origin) {
   if (!/^(audio\/|application\/octet-stream)/i.test(ct)) return null;
   const ext = /mpeg|mp3/i.test(ct) ? 'mp3' : /ogg/i.test(ct) ? 'ogg' : 'wav';
   const key = `audio/${id}.${ext}`;
+  if (useR2) {
+    try {
+      await env.AUDIO_BUCKET.put(key, r.body, { httpMetadata: { contentType: ct } });
+      return `${origin}/api/file/${key}`;
+    } catch { return null; } // 归档失败不影响出歌
+  }
   try {
-    await env.AUDIO_BUCKET.put(key, r.body, { httpMetadata: { contentType: ct } });
+    const buf = await r.arrayBuffer();
+    if (buf.byteLength > AUDIO_KV_MAX) return null; // 太大就不存了，前端还有本机缓存兜底
+    await env.TASKS_KV.put(key, arrayToBase64(buf), { expirationTtl: AUDIO_KV_TTL });
     return `${origin}/api/file/${key}`;
-  } catch { return null; } // 归档失败不影响出歌
+  } catch { return null; }
 }
 
 /* ---------- 音频代理白名单 ---------- */
@@ -634,6 +676,27 @@ function parseRange(header, total) {
   return { start, end };
 }
 
+/** 分享快照：只留展示需要的字段，音频只接受 https 链接 */
+function sharePayload(d) {
+  const title = String((d && d.title) || '').slice(0, 80);
+  const lyrics = String((d && d.lyrics) || '').slice(0, 5000);
+  if (!title || !lyrics) return null;
+  return {
+    title,
+    lyrics,
+    styles: Array.isArray(d.styles) ? d.styles.slice(0, 6).map(String) : [],
+    mood: String(d.mood || '').slice(0, 20),
+    voice: String(d.voice || '').slice(0, 20),
+    audioUrl: /^https:/i.test(d.audioUrl || '') ? String(d.audioUrl).slice(0, 500) : '',
+    at: Date.now()
+  };
+}
+
+/** 分享 id 只允许短横线/下划线/字母数字，避免拼进 KV key 时被构造 */
+function shareIdOk(id) {
+  return /^[A-Za-z0-9_-]{4,32}$/.test(String(id || ''));
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
@@ -654,7 +717,7 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.16+20270101140819',
+        version: '1.17+20270101142719',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
@@ -669,6 +732,17 @@ export default {
         r2Error: r2Err || undefined,
         note: env.SUNO_API_KEY || env.LYRIA_API_KEY || env.HF_TOKEN ? '音频引擎已就绪' : '未配置音频密钥，前端写词仍可正常使用'
       });
+    }
+
+    /* ---- 当天剩余额度：页面一打开就能显示准确数字（不消耗次数） ---- */
+    if (url.pathname === '/api/quota' && request.method === 'GET') {
+      const ip = clientIp(request);
+      const remaining = {};
+      for (const kind of Object.keys(LIMITS)) {
+        const used = await peekLimit(env, kind, ip);
+        remaining[kind] = Math.max(0, LIMITS[kind] - used);
+      }
+      return json({ ok: true, day: isoDay(), limits: LIMITS, remaining });
     }
 
     /* ---- 音频代理：白名单域名 + Range + CORS，让浏览器能播放、能录 MV 音轨 ---- */
@@ -1017,7 +1091,8 @@ export default {
         event,
         provider: String(d.provider || '').slice(0, 20),
         ok: !!d.ok,
-        ms: Math.max(0, Math.min(600000, Number(d.ms) || 0))
+        ms: Math.max(0, Math.min(600000, Number(d.ms) || 0)),
+        error: String(d.error || '').slice(0, 120) // 失败时带上原因，方便看公共 GPU 到底卡在哪
       };
       if (env.TASKS_KV) {
         try {
@@ -1033,35 +1108,121 @@ export default {
       return json({ ok: true });
     }
 
+    /* ---- 埋点读取端（管理用，需 ACCESS_TOKEN）：按天汇总各事件成功率和错误分布 ---- */
+    if (url.pathname === '/api/stats' && request.method === 'GET') {
+      if (!env.ACCESS_TOKEN || request.headers.get('Authorization') !== 'Bearer ' + env.ACCESS_TOKEN) {
+        return json({ error: '需要管理口令：Authorization: Bearer <ACCESS_TOKEN>' }, 403);
+      }
+      const day = String(url.searchParams.get('day') || isoDay()).slice(0, 10);
+      const events = {};
+      for (const ev of METRIC_EVENTS) {
+        let raw = null;
+        if (env.TASKS_KV) { try { raw = await env.TASKS_KV.get(`metric:${day}:${ev}`); } catch { /* ignore */ } }
+        let arr = [];
+        try { arr = raw ? JSON.parse(raw) || [] : []; } catch { arr = []; }
+        const errs = new Map();
+        let ok = 0, msSum = 0;
+        for (const e of arr) {
+          if (e && e.ok) ok++;
+          msSum += Number(e && e.ms) || 0;
+          if (e && !e.ok && e.error) {
+            const k = String(e.error).slice(0, 80);
+            errs.set(k, (errs.get(k) || 0) + 1);
+          }
+        }
+        events[ev] = {
+          total: arr.length,
+          ok,
+          failed: arr.length - ok,
+          avgMs: arr.length ? Math.round(msSum / arr.length) : 0,
+          topErrors: [...errs.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([error, count]) => ({ error, count }))
+        };
+      }
+      return json({ ok: true, day, events });
+    }
+
+    /* ---- 作品分享：存一份只读快照到 KV，30 天有效 ---- */
+    if (url.pathname === '/api/share' && request.method === 'POST') {
+      if (!env.TASKS_KV) return json({ error: '分享需要 KV 存储，当前未配置' }, 503);
+      const rawBody = await request.text().catch(() => '');
+      if (!rawBody || rawBody.length > 8192) return json({ error: '内容为空或过大' }, 400);
+      let d;
+      try { d = JSON.parse(rawBody); } catch { return json({ error: '内容不是合法 JSON' }, 400); }
+      const song = sharePayload(d);
+      if (!song) return json({ error: '缺少标题或歌词' }, 400);
+      const id = crypto.randomUUID().slice(0, 8);
+      try {
+        await env.TASKS_KV.put('share:' + id, JSON.stringify(song), { expirationTtl: SHARE_TTL });
+      } catch { return json({ error: '分享保存失败，请稍后再试' }, 503); }
+      return json({ ok: true, id, url: `${url.origin}/?song=${id}` });
+    }
+
+    if (url.pathname.startsWith('/api/share/') && request.method === 'GET') {
+      const id = url.pathname.slice('/api/share/'.length);
+      if (!shareIdOk(id)) return json({ error: '分享链接无效' }, 400);
+      let raw = null;
+      if (env.TASKS_KV) { try { raw = await env.TASKS_KV.get('share:' + id); } catch { /* ignore */ } }
+      if (!raw) return json({ error: '分享已过期或不存在' }, 404);
+      try {
+        return json({ ok: true, song: JSON.parse(raw) });
+      } catch {
+        return json({ error: '分享内容损坏' }, 500);
+      }
+    }
+
     const mf = url.pathname.match(/^\/api\/file\/(audio\/[A-Za-z0-9_-]+\.(wav|mp3|ogg))$/);
-    if (mf && request.method === 'GET' && env.AUDIO_BUCKET) {
+    if (mf && request.method === 'GET') {
       const key = mf[1];
-      // 先 head 拿总长度，再按 Range 只取需要的片段（Safari / iOS 拖动进度条必须 206）
-      let meta = null;
-      try { meta = await env.AUDIO_BUCKET.head(key); } catch { /* ignore */ }
-      const total = meta ? Number(meta.size) : null;
+      const ext = mf[2];
       const h = new Headers();
-      h.set('Content-Type', (meta && meta.httpMetadata?.contentType) || 'audio/wav');
+      h.set('Content-Type', ext === 'mp3' ? 'audio/mpeg' : ext === 'ogg' ? 'audio/ogg' : 'audio/wav');
       h.set('Cache-Control', 'public, max-age=31536000, immutable');
       h.set('Access-Control-Allow-Origin', '*');
       h.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
       h.set('Accept-Ranges', 'bytes');
+
+      // 优先 R2（永久归档），没开 R2 时读 KV 兜底（30 天）
+      let total = null;
+      let readRange = null;
+      if (env.AUDIO_BUCKET) {
+        // 先 head 拿总长度，再按 Range 只取需要的片段（Safari / iOS 拖动进度条必须 206）
+        let meta = null;
+        try { meta = await env.AUDIO_BUCKET.head(key); } catch { /* ignore */ }
+        total = meta ? Number(meta.size) : null;
+        if (meta && meta.httpMetadata?.contentType) h.set('Content-Type', meta.httpMetadata.contentType);
+        readRange = async (rg) => {
+          const obj = rg
+            ? await env.AUDIO_BUCKET.get(key, { range: { offset: rg.start, length: rg.end - rg.start + 1 } })
+            : await env.AUDIO_BUCKET.get(key);
+          return obj ? obj.body : null;
+        };
+      } else if (env.TASKS_KV) {
+        let raw = null;
+        try { raw = await env.TASKS_KV.get(key); } catch { /* ignore */ }
+        if (!raw) return json({ error: '音频不存在' }, 404);
+        const bytes = base64ToArray(raw);
+        total = bytes.length;
+        readRange = async (rg) => (rg ? bytes.subarray(rg.start, rg.end + 1) : bytes);
+      } else {
+        return json({ error: '音频不存在' }, 404);
+      }
+
       const rg = parseRange(request.headers.get('Range'), total);
       if (rg === 'invalid') {
         h.set('Content-Range', `bytes */${total}`);
         return new Response(null, { status: 416, headers: h });
       }
       if (rg) {
-        const obj = await env.AUDIO_BUCKET.get(key, { range: { offset: rg.start, length: rg.end - rg.start + 1 } });
-        if (!obj) return json({ error: '音频不存在' }, 404);
+        const body = await readRange(rg);
+        if (!body) return json({ error: '音频不存在' }, 404);
         h.set('Content-Range', `bytes ${rg.start}-${rg.end}/${total}`);
         h.set('Content-Length', String(rg.end - rg.start + 1));
-        return new Response(obj.body, { status: 206, headers: h });
+        return new Response(body, { status: 206, headers: h });
       }
-      const obj = await env.AUDIO_BUCKET.get(key);
-      if (!obj) return json({ error: '音频不存在' }, 404);
-      if (obj.size) h.set('Content-Length', String(obj.size));
-      return new Response(obj.body, { headers: h });
+      const body = await readRange(null);
+      if (!body) return json({ error: '音频不存在' }, 404);
+      if (total) h.set('Content-Length', String(total));
+      return new Response(body, { headers: h });
     }
 
     return json({ error: 'Not Found' }, 404);

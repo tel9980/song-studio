@@ -50,7 +50,8 @@
         event,
         provider: extra && extra.provider,
         ok: !!(extra && extra.ok),
-        ms: extra && extra.ms
+        ms: extra && extra.ms,
+        error: extra && extra.error ? String(extra.error).slice(0, 120) : ''
       });
       fetch(API_BASE + '/api/metrics', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true
@@ -204,9 +205,16 @@
   }
   const MAX_SONGS = 30;
   const MAX_LYRIC_CHARS = 5000; // 单首歌词上限，防止单首撑爆 localStorage
+  function showSongsHint(text) {
+    const el = $('songsHint');
+    if (!el) return;
+    el.hidden = false;
+    el.textContent = text;
+  }
   function saveSongs() {
     try {
       // LRU：新生成的排前面，超出上限从尾部淘汰
+      const dropped = Math.max(0, state.songs.length - MAX_SONGS);
       let list = state.songs.slice(0, MAX_SONGS);
       // 歌词截断，防止单首过大
       list = list.map(s => Object.assign({}, s, {
@@ -214,11 +222,17 @@
         prompt: String(s.prompt || '').slice(0, 2000)
       }));
       localStorage.setItem('song_studio_songs', JSON.stringify(list));
+      if (dropped > 0) {
+        state.songs = list;
+        showSongsHint(`作品本最多保留最近 ${MAX_SONGS} 首，已自动淘汰最早的 ${dropped} 首 —— 点「导出备份」可保存全部`);
+      }
     } catch (e) {
       // 空间不足：砍掉最老的一半再试
       try {
         const half = Math.max(1, Math.floor(state.songs.length / 2));
         localStorage.setItem('song_studio_songs', JSON.stringify(state.songs.slice(0, half).map(s => Object.assign({}, s, { lyrics: String(s.lyrics || '').slice(0, MAX_LYRIC_CHARS) }))));
+        state.songs = state.songs.slice(0, half);
+        showSongsHint(`浏览器存储空间不够，已只保留最近 ${half} 首 —— 建议先导出备份`);
       } catch { /* 放弃 */ }
     }
   }
@@ -354,10 +368,51 @@
       else if (d && d.ace) setFreeReady();
       else setNeedKey();
       setLimits(d && d.limits);
+      loadQuota();
     } catch (e) {
       state.engineReady = false;
       setOffline();
     }
+  }
+
+  /** 打开页面就查一次今天还剩多少次，不用等下一次调用才校正 */
+  async function loadQuota() {
+    if (!API_BASE) return;
+    try {
+      const r = await fetch(API_BASE + '/api/quota');
+      if (!r.ok) return;
+      const d = await r.json();
+      if (!d || !d.remaining) return;
+      state.remaining = Object.assign({}, state.remaining, d.remaining);
+      if (d.limits) state.limits = d.limits;
+      renderQuota();
+    } catch { /* 额度查询失败不影响使用 */ }
+  }
+
+  /** 分享链接 ?song=xxx：只读打开，不写进本机作品本 */
+  async function maybeOpenSharedSong() {
+    const m = /[?&]song=([A-Za-z0-9_-]{4,32})/.exec(location.search);
+    if (!m || !API_BASE) return;
+    try {
+      const r = await fetch(API_BASE + '/api/share/' + m[1]);
+      if (!r.ok) return;
+      const d = await r.json();
+      const s = d && d.song;
+      if (!s) return;
+      $('shareBanner').hidden = false;
+      $('title').value = s.title || '';
+      $('songTitle').value = s.title || '';
+      $('lyrics').value = s.lyrics || '';
+      state.styles = new Set(Array.isArray(s.styles) && s.styles.length ? s.styles.slice(0, 6) : ['华语流行']);
+      $('styles').querySelectorAll('.chip').forEach(el => el.classList.toggle('on', state.styles.has(el.dataset.s)));
+      state.current = {
+        id: 'share-' + m[1], title: s.title || '', lyrics: s.lyrics || '',
+        styles: [...state.styles], mood: s.mood || '', voice: s.voice || '',
+        audioUrl: s.audioUrl || ''
+      };
+      if (s.audioUrl) { $('audio').src = s.audioUrl; $('player').classList.add('show'); }
+      toast('这是别人分享的一首歌，可以直接听、看歌词');
+    } catch { /* 分享打不开就按正常页面用 */ }
   }
 
   function showSource(source) {
@@ -467,7 +522,7 @@
           toast('语音试听已就绪（朗读，非演唱）');
           report('tts', { ok: true, ms: Date.now() - t0 });
         } catch (e) {
-          report('tts', { ok: false, ms: Date.now() - t0 });
+          report('tts', { ok: false, ms: Date.now() - t0, error: String(e && e.message || e) });
           toast('语音试听失败：' + (e && e.message || e));
         } finally {
           btn.disabled = false;
@@ -478,6 +533,7 @@
       }
     });
     $('cancelAudio').addEventListener('click', () => {
+      clearEngineRetry();
       if (engineCtl) engineCtl.abort();
       const id = state.lastTaskId;
       if (id && API_BASE) {
@@ -553,6 +609,7 @@
       .forEach(id => { const el = $(id); if (el) { el.addEventListener('input', queueDraft); el.addEventListener('change', queueDraft); } });
     $('styles').addEventListener('click', queueDraft);
     checkHealth();
+    maybeOpenSharedSong();
     // 断网 / 恢复网络：说清楚哪些还能用（写词自动本地模板、MV 和字幕照常）
     window.addEventListener('offline', () => {
       setOffline();
@@ -564,6 +621,33 @@
     });
     if (!navigator.onLine) setOffline();
     $('downloadAudio').addEventListener('click', downloadAudio);
+    $('shareBtn').addEventListener('click', async () => {
+      const cur = state.current || {};
+      const title = ($('songTitle').value || cur.title || '').trim();
+      const lyrics = ($('lyrics').value || '').trim();
+      if (!title || !lyrics) { toast('先写好歌名和歌词再分享'); return; }
+      const btn = $('shareBtn');
+      btn.disabled = true; btn.textContent = '⏳ 生成分享链接…';
+      try {
+        const r = await fetch(API_BASE + '/api/share', {
+          method: 'POST', headers: apiHeaders(),
+          body: JSON.stringify({
+            title, lyrics, styles: [...state.styles],
+            mood: $('mood').value, voice: $('voice').value,
+            audioUrl: cur.audioUrl || ''
+          })
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || '分享失败');
+        let copied = false;
+        try { await navigator.clipboard.writeText(d.url); copied = true; } catch { /* 剪贴板不可用 */ }
+        toast(copied ? '分享链接已复制，发给朋友就能听' : '分享链接已生成', { label: '打开看看', fn: () => window.open(d.url, '_blank') });
+      } catch (e) {
+        toast('分享失败：' + (e && e.message || e));
+      } finally {
+        btn.disabled = false; btn.textContent = '🔗 分享这首歌';
+      }
+    });
     $('audio').addEventListener('play', () => report('play', { ok: true }));
     $('useSongMv').addEventListener('click', () => {
       $('mvUseSong').click();
@@ -684,7 +768,7 @@
       report('lyrics', { ok: true, ms: Date.now() - t0 });
       return text;
     } catch (e) {
-      report('lyrics', { ok: false, ms: Date.now() - t0 });
+      report('lyrics', { ok: false, ms: Date.now() - t0, error: String(e && e.message || e) });
       throw e;
     }
   }
@@ -836,7 +920,7 @@
 
     // 不自动触发出歌：用户可能只想写歌词做 MV，不一定要等 10-40 秒出歌
     if (state.engineReady) {
-      toast('歌词写好了 🎶', { label: '🎧 现在就出歌', fn: () => { if (state.current) callEngine(state.current).catch(handleEngineError); } });
+      toast('歌词写好了 🎶', { label: '🎧 现在就出歌', fn: () => { if (state.current) runEngine(state.current, 0); } });
       $('statusText').textContent = '歌词写好了 · 点「现在就出歌」开始生成成曲（约 10–40 秒），也可以先做 MV';
     } else {
       toast('歌词写好了 🎶');
@@ -865,7 +949,7 @@
       $('statusText').textContent = '歌词写好了 · 出歌没成功：' + detail;
       toast('出歌没成功，歌词还在', {
         label: '重试出歌',
-        fn: () => { if (state.current) callEngine(state.current).catch(handleEngineError); }
+        fn: () => { if (state.current) runEngine(state.current, 0); }
       });
     }
   }
@@ -939,7 +1023,7 @@
     const cancel = $('cancelAudio');
     cancel.hidden = false;
     const t0 = Date.now();
-    let genOk = false, genProvider = '';
+    let genOk = false, genProvider = '', genErr = '';
     let polling = false;
     const tick = () => {
       if (!polling) $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（免费引擎通常 10–40 秒）`;
@@ -983,11 +1067,40 @@
       $('statusText').textContent = '出歌完成 · 可以直接试听';
       toast('出歌完成 🎧');
       genOk = true;
+    } catch (e) {
+      genErr = String(e && e.message || e);
+      throw e;
     } finally {
       clearInterval(tickTimer);
       cancel.hidden = true;
       engineCtl = null;
-      report('generate', { provider: genProvider, ok: genOk, ms: Date.now() - t0 });
+      report('generate', { provider: genProvider, ok: genOk, ms: Date.now() - t0, error: genErr });
+    }
+  }
+
+  /* 出歌失败自动重试一次：公共 GPU 高峰经常抽风，静默等 30 秒再试，不扣次数 */
+  let engineRetryTimer = 0;
+  function clearEngineRetry() {
+    if (engineRetryTimer) { clearTimeout(engineRetryTimer); engineRetryTimer = 0; }
+  }
+  async function runEngine(song, attempt) {
+    clearEngineRetry();
+    try {
+      await callEngine(song);
+    } catch (e) {
+      const msg = String(e && e.message || e);
+      const aborted = e && e.name === 'AbortError';
+      const retryable = !aborted && !/未配置|503|429|额度|次数|口令|401|403/.test(msg);
+      if (retryable && !attempt) {
+        $('statusText').textContent = '出歌没成功，30 秒后自动重试一次（1/2）…';
+        toast('出歌没成功，30 秒后自动重试一次');
+        engineRetryTimer = setTimeout(() => {
+          engineRetryTimer = 0;
+          if (state.current && state.current.id === song.id) runEngine(song, 1);
+        }, 30000);
+        return;
+      }
+      handleEngineError(e);
     }
   }
 
@@ -1555,9 +1668,12 @@
         if (tr) { stream.addTrack(tr); hasAudio = true; }
       }
     } catch { /* 跨域音频无法捕获 */ }
-    const types = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+    // 手机 Safari / 微信内置浏览器只认 MP4，桌面 Chrome 认 WebM；两种都试
+    const types = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm',
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4'];
     const mimeType = types.find(t => MediaRecorder.isTypeSupported(t));
     if (!mimeType) return toast('浏览器不支持视频导出，请改用下载字幕 + 剪映');
+    const isMp4 = /mp4/.test(mimeType);
     const chunks = [];
     const rec = new MediaRecorder(stream, { mimeType });
     mv.recCancelled = false;
@@ -1566,7 +1682,7 @@
       stream.getTracks().forEach(t => t.stop());
       mvStopLoop();
       if (!a.paused) a.pause();
-      if (!mv.recCancelled) mvDownloadBlob(new Blob(chunks, { type: 'video/webm' }), 'webm', hasAudio);
+      if (!mv.recCancelled) mvDownloadBlob(new Blob(chunks, { type: isMp4 ? 'video/mp4' : 'video/webm' }), isMp4 ? 'mp4' : 'webm', hasAudio);
       else toast('已停止录制（前面的片段已保存）');
     };
     rec.start();
@@ -1866,7 +1982,8 @@
     // 只判断浏览器能力；CCapture 本身点导出时才按需下载
     const canCC = typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
     const canRec = canCC || !!(window.MediaRecorder && HTMLCanvasElement.prototype.captureStream &&
-      ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].some(t => MediaRecorder.isTypeSupported(t)));
+      ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm',
+        'video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4'].some(t => MediaRecorder.isTypeSupported(t)));
     if (canCC) $('mvRec').textContent = '⏺ 导出 MP4';
     if (!canRec) {
       $('mvRec').hidden = true;
