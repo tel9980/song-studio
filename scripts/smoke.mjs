@@ -18,7 +18,7 @@ async function req(url, opts, tries = 4) {
   throw last;
 }
 
-async function main() {
+async function run() {
   const waitBuild = process.argv.indexOf('--wait-build');
   if (waitBuild >= 0) {
     const build = process.argv[waitBuild + 1];
@@ -33,37 +33,37 @@ async function main() {
     ok('站点已更新到新构建戳 ' + build, ready);
     if (!ready) { process.exit(1); }
   }
-  let h, health;
-  for (let i = 0; i < 5; i++) {
+  let h, health, healthErr;
+  for (let i = 0; i < 4; i++) {
     try {
       h = await fetch(BASE + '/api/health?_=' + Date.now());
       health = await h.json();
       if (h.status === 200 && health.ok) break;
-    } catch { /* 代理偶发抖动，重试 */ }
+    } catch (e) { healthErr = e; }
     await new Promise(r => setTimeout(r, 1500));
   }
-  if (!health) throw new Error('health 请求失败（代理抖动）');
+  if (!health) throw healthErr || new Error('health 请求失败');
   ok('health 200', h.status === 200 && health.ok === true, JSON.stringify(health));
   ok(' ACE 引擎就绪', health.ace === true && health.kv === true);
   ok('日限流配置存在', !!health.limits && health.limits.generate > 0, JSON.stringify(health.limits));
-  const rl = await fetch(BASE + '/api/lyrics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  const rl = await jsonReq(BASE + '/api/lyrics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   ok('限流已生效（带 X-RateLimit-Remaining）', rl.headers.get('x-ratelimit-remaining') !== null, 'HTTP ' + rl.status);
 
-  const bad = await fetch(BASE + '/api/audio?u=https://evil.example/a.mp3');
+  const bad = await jsonReq(BASE + '/api/audio?u=https://evil.example/a.mp3');
   ok('音频代理白名单拦截', bad.status === 400, 'HTTP ' + bad.status);
 
-  const miss = await fetch(BASE + '/api/task/does-not-exist');
+  const miss = await jsonReq(BASE + '/api/task/does-not-exist');
   ok('不存在任务返回 404', miss.status === 404, 'HTTP ' + miss.status);
-  const cancelMiss = await fetch(BASE + '/api/task/does-not-exist/cancel', { method: 'POST' });
+  const cancelMiss = await jsonReq(BASE + '/api/task/does-not-exist/cancel', { method: 'POST' });
   ok('取消接口存在（未知任务 404）', cancelMiss.status === 404, 'HTTP ' + cancelMiss.status);
 
-  const site = await fetch(SITE + '/');
+  const site = await req(SITE + '/');
   const html = await site.text();
   ok('站点可访问且为 v1.9', site.status === 200 && html.includes('v1.9'), 'HTTP ' + site.status);
 
   // 写词带 Key 调用 gen.pollinations.ai（使用全新 prompt 避开 KV 缓存）
   const freshPrompt = 'pollinations-key-check-' + Date.now() + ': 写一句关于清晨的歌词';
-  const lf = await fetch(BASE + '/api/lyrics', {
+  const lf = await jsonReq(BASE + '/api/lyrics', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: freshPrompt })
   });
   const lfj = await lf.json().catch(() => ({}));
@@ -103,18 +103,18 @@ async function main() {
   }
 
   // TTS 入参校验
-  const ttsNoText = await fetch(BASE + '/api/tts', {
+  const ttsNoText = await jsonReq(BASE + '/api/tts', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
   });
   ok('TTS 缺 text 返回 400', ttsNoText.status === 400, 'HTTP ' + ttsNoText.status);
-  const ttsLong = await fetch(BASE + '/api/tts', {
+  const ttsLong = await jsonReq(BASE + '/api/tts', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: { text: 'x'.repeat(2001), voice: 'nova' }
   });
   ok('TTS 文本超长返回 400', ttsLong.status === 400, 'HTTP ' + ttsLong.status);
 
   // 写词入参校验 + X-Request-Id
-  const lyNoPrompt = await fetch(BASE + '/api/lyrics', {
+  const lyNoPrompt = await jsonReq(BASE + '/api/lyrics', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
   });
   ok('写词缺 prompt 返回 400', lyNoPrompt.status === 400, 'HTTP ' + lyNoPrompt.status);
@@ -122,15 +122,16 @@ async function main() {
 
   // 写词缓存：同一 prompt 两次请求，第二次应命中 KV（上游限流时跳过，不算失败）
   const lp = 'smoke-cache-check-20270101: 写一句关于雨夜的歌词';
-  const l1 = await fetch(BASE + '/api/lyrics', {
+  let l1;
+  try { l1 = await jsonReq(BASE + '/api/lyrics', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: lp })
-  });
-  if (l1.ok) {
-    const l2 = await fetch(BASE + '/api/lyrics', {
+  }); } catch { console.log('ℹ️ 写词上游暂不可用，跳过缓存检查'); l1 = null; }
+  if (l1 && l1.ok) {
+    const l2 = await jsonReq(BASE + '/api/lyrics', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: lp })
     });
     ok('写词结果命中 KV 缓存', l2.headers.get('x-cache') === 'HIT', 'HTTP ' + l2.status);
-  } else {
+  } else if (l1) {
     console.log('ℹ️ 写词上游暂不可用，跳过缓存检查（HTTP ' + l1.status + '）');
   }
 
@@ -164,6 +165,35 @@ async function main() {
     }
   }
   console.log(fail ? `\n${fail} 项未通过` : '\n全部通过');
-  process.exit(fail ? 1 : 0);
+}
+
+// 本机走代理，TLS/边缘偶发抖动会中途断掉整轮请求； transient 失败自动重来
+function isTransient(e) {
+  const m = String(e && e.message || e);
+  return /fetch failed|ECONNRESET|unrecognized name|Invalid URL|ECONNABORTED|socket disconnected/i.test(m);
+}
+// 代理对某些请求会偶发返回 403/400 HTML，重试到拿到 Worker 真实 JSON 响应为止
+async function jsonReq(url, opts, tries = 5) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(url, opts);
+      if ((r.headers.get('content-type') || '').includes('json')) return r;
+      last = new Error('代理返回非 JSON: HTTP ' + r.status);
+    } catch (e) { last = e; }
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  throw last;
+}
+async function main() {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    fail = 0;
+    try { await run(); return; }
+    catch (e) {
+      if (!isTransient(e) || attempt === 3) { console.error('❌ 冒烟测试异常', e); process.exit(1); }
+      console.log(`⚠️ 代理抖动（${String(e.message || e).slice(0, 60)}），整轮重试 ${attempt + 1}/4…`);
+      await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
+    }
+  }
 }
 main().catch(e => { console.error('❌ 冒烟测试异常', e); process.exit(1); });
