@@ -66,6 +66,8 @@ npx wrangler secret put SUNO_API_KEY   # 或 LYRIA_API_KEY
 
 ## 部署
 
+**线上地址：https://mc.1211.cc.cd**（Cloudflare Pages 项目 `song-studio`，账号 fb907；自定义域名在 1211.cc.cd 的 DNS 里配 CNAME → `song-studio-cyn.pages.dev`）。
+
 静态站，无任何构建步骤。推送到 GitHub 后可直接部署到 Cloudflare Pages（channel A 或 D）：
 
 - 构建命令：留空
