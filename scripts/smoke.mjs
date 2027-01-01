@@ -50,6 +50,7 @@ async function run() {
   ok('health 200', h.status === 200 && health.ok === true, JSON.stringify(health));
   ok(' ACE 引擎就绪', health.ace === true && health.kv === true);
   ok('日限流配置存在', !!health.limits && health.limits.generate > 0, JSON.stringify(health.limits));
+  ok('Gemini 写词通道已配置', health.gemini === true, 'gemini=' + health.gemini);
   const rl = await jsonReq(BASE + '/api/lyrics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   // v1.11：参数校验排在限流之前 —— 缺 prompt 的 400 不应扣额度，也不会有 X-RateLimit-Remaining
   ok('无效请求不扣额度（400 且无 X-RateLimit-Remaining）',
@@ -67,14 +68,14 @@ async function run() {
   const html = await site.text();
   ok(`站点可访问且为 ${SITE_VERSION}`, site.status === 200 && html.includes(SITE_VERSION), 'HTTP ' + site.status);
 
-  // 写词带 Key 调用 gen.pollinations.ai（使用全新 prompt 避开 KV 缓存）
+  // 写词走 Gemini 反代（OpenAI 兼容，使用全新 prompt 避开 KV 缓存；未配 Gemini 时自动落 Pollinations）
   const freshPrompt = 'pollinations-key-check-' + Date.now() + ': 写一句关于清晨的歌词';
   const lf = await jsonReq(BASE + '/api/lyrics', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: freshPrompt })
   });
   const lfj = await lf.json().catch(() => ({}));
-  ok('写词走带 Key 的 gen.pollinations.ai', lf.ok && typeof lfj.text === 'string' && lfj.text.length >= 20,
-    'HTTP ' + lf.status + ' ' + JSON.stringify(lfj).slice(0, 160));
+  ok('写词走 Gemini 反代', lf.ok && typeof lfj.text === 'string' && lfj.text.length >= 20 && /gemini/i.test(lfj.model || ''),
+    'HTTP ' + lf.status + ' model=' + (lfj.model || '') + ' ' + JSON.stringify(lfj).slice(0, 160));
   ok('限流已生效（有效请求带 X-RateLimit-Remaining）',
     lf.headers.get('x-ratelimit-remaining') !== null, 'HTTP ' + lf.status);
 

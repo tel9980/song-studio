@@ -1,7 +1,7 @@
 /**
- * 一语成歌 · 音频引擎 Worker（v1.11）
+ * 一语成歌 · 音频引擎 Worker（v1.12）
  * 协议：
- *   GET  /api/health                  -> {ok, service, suno, lyria, ace, kv, r2, auth, limits}
+ *   GET  /api/health                  -> {ok, service, suno, lyria, ace, gemini, kv, r2, auth, limits}
  *   GET  /api/file/:key               -> 从 R2 读取永久归档音频（启用 R2 后）
  *   POST /api/generate {title,prompt,lyrics,style,mood,voice,length} -> {taskId, provider} (202) / {audioUrl}
  *   GET  /api/task/:id                -> {status, audioUrl?, error?}
@@ -14,6 +14,8 @@
  *   - LYRIA_API_KEY + LYRIA_API_BASE（Gemini 兼容端点）
  *   - HF_TOKEN：免费 Hugging Face 账号 token，走公共 ACE-Step Space 出带人声的整首歌（零费用）
  *   - POLLINATIONS_KEY：Pollinations sk_ 密钥，用于 AI 写词与 TTS 语音试听（仅服务端）
+ *   - GEMINI_API_KEY：Gemini 反代（OpenAI 兼容 /v1，默认 https://ge.1211.cc.cd/v1）的密钥，配了它写词优先走 Gemini
+ *   - GEMINI_BASE / GEMINI_MODEL（可选）：反代地址与默认模型，默认 https://ge.1211.cc.cd/v1 与 models/gemini-3.5-flash-lite
  *   - ACCESS_TOKEN（可选）：给 /api/generate 与 /api/lyrics 加一道 Bearer 口令
  * 任务表与限流优先存 KV（binding TASKS_KV），没配 KV 时退回 isolate 内存 Map。
  */
@@ -36,6 +38,36 @@ const LYRIC_CACHE_TTL = 86400; // 写词结果缓存 24 小时，减少 Pollinat
 const TTS_CACHE_TTL = 86400; // 语音试听结果缓存 24 小时，同文本不再计费
 const POLLINATIONS_BASE = 'https://gen.pollinations.ai';
 const TTS_VOICES = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'];
+
+/**
+ * AI 写词的上游通道（按顺序尝试，前一个失败自动落到下一个）：
+ * Gemini 反代（OpenAI 兼容 /chat/completions）→ Pollinations。
+ * 反代地址和模型都可用环境变量覆盖，密钥不落源码。
+ */
+export function lyricProviders(env) {
+  const out = [];
+  if (env && env.GEMINI_API_KEY) {
+    const base = String(env.GEMINI_BASE || 'https://ge.1211.cc.cd/v1').replace(/\/+$/, '');
+    const model = env.GEMINI_MODEL || 'models/gemini-3.5-flash-lite';
+    out.push({
+      id: 'gemini',
+      url: base + '/chat/completions',
+      key: env.GEMINI_API_KEY,
+      models: [model],
+      extra: { max_tokens: 1500 }, // 歌词够用，防跑飞
+    });
+  }
+  out.push({
+    id: 'pollinations',
+    url: env && env.POLLINATIONS_KEY ? POLLINATIONS_BASE + '/v1/chat/completions' : 'https://text.pollinations.ai/openai',
+    key: (env && env.POLLINATIONS_KEY) || '',
+    models: env && env.POLLINATIONS_KEY
+      ? ['openai/gpt-5.4-nano', 'tencent/hy4.1-flash']
+      : ['openai', 'openai-fast'],
+    extra: {},
+  });
+  return out;
+}
 
 // 限流计数器必须覆盖整个自然天：KV TTL 若写成 90 秒，"每日限额"会退化成每 90 秒重置
 function secondsUntilEndOfDay() {
@@ -455,10 +487,11 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.11+20270101115716',
+        version: '1.12+20270101122421',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
+        gemini: !!env.GEMINI_API_KEY,
         pollinations: !!env.POLLINATIONS_KEY,
         kv: kvOk,
         r2: r2Ok,
@@ -526,44 +559,42 @@ export default {
       const rl = await checkLimit(env, 'lyrics', clientIp(request));
       if (!rl.ok) return json({ error: '今日 AI 写词次数已用完，明天再试或改用本地模板' }, 429, { 'X-RateLimit-Remaining': '0' });
       const rlHeader = { 'X-RateLimit-Remaining': String(rl.remaining) };
-      const models = env.POLLINATIONS_KEY
-        ? ['openai/gpt-5.4-nano', 'tencent/hy4.1-flash']
-        : ['openai', 'openai-fast'];
       let lastErr = '';
-      for (const model of models) {
-        try {
-          const headers = { 'Content-Type': 'application/json' };
-          if (env.POLLINATIONS_KEY) headers.Authorization = 'Bearer ' + env.POLLINATIONS_KEY;
-          const r = await fetchWithRetry(env.POLLINATIONS_KEY
-            ? POLLINATIONS_BASE + '/v1/chat/completions'
-            : 'https://text.pollinations.ai/openai', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], ...(wantsStream ? { stream: true } : {}) })
-          });
-          if (!r.ok) {
-            const detail = (await r.text().catch(() => '')).slice(0, 200);
-            lastErr = 'HTTP ' + r.status + ' ' + detail;
-            if (r.status === 402 || r.status === 429) break; // 同一出口被限流，换模型也没用，快速返回
-            continue;
-          }
-          // 上游真的开始流式输出：边收边转发，首字延迟从 ~20s 降到 1–2s
-          const ctype = String(r.headers.get('content-type') || '').toLowerCase();
-          if (wantsStream && r.body && ctype.includes('text/event-stream')) {
-            return sseLyrics(env, r, model, ck, rlHeader);
-          }
-          const d = await r.json().catch(() => null);
-          const text = d?.choices?.[0]?.message?.content?.trim();
-          if (text && text.length >= 20) {
-            const clean = cleanLyricText(text);
-            if (env.TASKS_KV) {
-              try { await env.TASKS_KV.put(ck, JSON.stringify({ text: clean, model }), { expirationTtl: LYRIC_CACHE_TTL }); } catch { /* ignore */ }
+      for (const prov of lyricProviders(env)) {
+        for (const model of prov.models) {
+          try {
+            const headers = { 'Content-Type': 'application/json' };
+            if (prov.key) headers.Authorization = 'Bearer ' + prov.key;
+            const r = await fetchWithRetry(prov.url, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], ...(wantsStream ? { stream: true } : {}), ...(prov.extra || {}) })
+            });
+            if (!r.ok) {
+              const detail = (await r.text().catch(() => '')).slice(0, 200);
+              lastErr = prov.id + ' HTTP ' + r.status + ' ' + detail;
+              if (r.status === 401 || r.status === 403) continue; // 密钥问题换下一个通道
+              if (r.status === 402 || r.status === 429) continue; // 被限流：换通道（Gemini 429 → Pollinations 兜底）
+              continue;
             }
-            if (wantsStream) return sseOnce(clean, model, rlHeader);
-            return json({ text: clean, model }, 200, rlHeader);
-          }
-          lastErr = '返回内容过短';
-        } catch (e) { lastErr = String(e && e.message || e); }
+            // 上游真的开始流式输出：边收边转发，首字延迟从 ~20s 降到 1–2s
+            const ctype = String(r.headers.get('content-type') || '').toLowerCase();
+            if (wantsStream && r.body && ctype.includes('text/event-stream')) {
+              return sseLyrics(env, r, model, ck, rlHeader);
+            }
+            const d = await r.json().catch(() => null);
+            const text = d?.choices?.[0]?.message?.content?.trim();
+            if (text && text.length >= 20) {
+              const clean = cleanLyricText(text);
+              if (env.TASKS_KV) {
+                try { await env.TASKS_KV.put(ck, JSON.stringify({ text: clean, model }), { expirationTtl: LYRIC_CACHE_TTL }); } catch { /* ignore */ }
+              }
+              if (wantsStream) return sseOnce(clean, model, rlHeader);
+              return json({ text: clean, model }, 200, rlHeader);
+            }
+            lastErr = '返回内容过短';
+          } catch (e) { lastErr = String(e && e.message || e); }
+        }
       }
       return json({ error: 'AI 写词暂时不可用：' + lastErr }, 502);
     }

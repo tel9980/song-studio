@@ -20,10 +20,12 @@
 
 **v1.11（门禁 / 移动端 / 安全头版）**：发布链路补上门禁（`.github/workflows/ci.yml` 在每次 push / PR 上跑 `npm ci && npm test` + 语法检查，57 个单测，红了就别发布）；`deploy.sh` 不再写死 wrangler 路径（`$WRANGLER` → PATH → 本项目 `node_modules` → `npx --yes wrangler`），`git add -A .` 不再漏新文件；构建戳统一走 `scripts/build.sh` 且幂等，版本号只在 `package.json` 一处；Worker：`/api/metrics` 事件名白名单 + 不再 KV 读改写丢计数、限流改在参数校验之后扣、R2 `GET /api/file` 支持 `Range` 分段（iOS Safari 可拖进度条）、`/api/lyrics` 支持 SSE 流式输出（首字 1–2 秒）、音频代理白名单收紧到具体 Space 子域；前端：写词边生成边填框、出歌 taskId 落 localStorage（刷新后续跑，不白耗额度）、CCapture 改到点「导出 MP4」时才按需加载（首屏少 114KB，SW 不再预缓存）、MV 录制结束立即释放整首 PCM、`lib/song-utils.js` 拆出纯函数并让测试直接测真实实现、补 `manifest.json` + PWA 图标（可「添加到主屏幕」）、`_headers` 加 CSP / nosniff / Referrer-Policy 与静态资源缓存策略、MV 画布与控件补 `aria-label` 与 `aria-live` 状态播报。
 
+**v1.12（Gemini 写词通道）**：Worker Secret 新增 `GEMINI_API_KEY`（可配 `GEMINI_BASE` / `GEMINI_MODEL` 覆盖地址与模型），`/api/lyrics` 改为按顺序试通道：**Gemini 反代（OpenAI 兼容 `/chat/completions`，默认 `https://ge.1211.cc.cd/v1` + `models/gemini-3.5-flash-lite`）→ Pollinations**，前一个 401/402/429 或返回失败自动落到下一个；Gemini 通道带 `max_tokens: 1500` 防跑飞，流式 SSE 协议不变（前端无感），`GET /api/health` 新增 `gemini` 字段。密钥只放 Worker Secret，不进前端、不进仓库。
+
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。
-- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `HF_TOKEN`（免费 ACE-Step 引擎，已配好）或 `SUNO_API_KEY` / `LYRIA_API_KEY` 后自动一键出歌。配 `POLLINATIONS_KEY` 后 AI 写词走带密钥通道（绕开匿名 402 限额），页面「🗣 语音试听」可用；日限流为出歌 12 次 / 写词 40 次 / 语音试听 20 次（按 IP，按自然天重置；配置 Upstash Redis 后为跨 isolate 原子计数）。
+- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `HF_TOKEN`（免费 ACE-Step 引擎，已配好）或 `SUNO_API_KEY` / `LYRIA_API_KEY` 后自动一键出歌。配 `GEMINI_API_KEY` 后 AI 写词优先走 Gemini 反代（配 `POLLINATIONS_KEY` 作兜底并启用「🗣 语音试听」）；日限流为出歌 12 次 / 写词 40 次 / 语音试听 20 次（按 IP，按自然天重置；配置 Upstash Redis 后为跨 isolate 原子计数）。
 - **歌词 MV 工坊（纯前端）**：Canvas 16:9 逐字点亮歌词预览（用成曲音频或本机音频驱动，无音频时按歌曲时长自动推演）；CCapture 固定帧率导出 MP4（含音轨，旧浏览器回退 WebM）；5 套 MV 动效主题；支持打点 / 粘贴 SRT·LRC 对齐歌词时间轴；免费 AI 为每句歌词生成分镜 + 即梦AI 提示词（失败时回退本地模板）；下载 SRT 字幕可直接导入剪映 / OpenFilm。
 - **免费做 MV 的组合**：剪映 + 妙音AI / 即梦AI（全程免费），或开源 MIT 的 [OpenFilm](https://github.com/openfilm/openfilm)（本地免费、逐字动画字幕，桌面版或 `npx skills add openfilm/openfilm`）。
 - **关于免费整首音频**：Cloudflare Workers AI 无音乐生成模型；Hugging Face 免费 Space 的匿名 API 受 ZeroGPU 时长/安全校验限制，但拿到一个 HF 账号 token（`X-HF-Authorization: Bearer ...`）后即可免费调用 ACE-Step Space 出带人声的整首歌（v1.5 已接好，公共 GPU 偶有排队）；更稳的免费方案仍是本机 GPU（ACE-Step-1.5 / YuE）。
@@ -68,6 +70,8 @@ Worker 源码在 `worker/index.js`、`worker/wrangler.toml`，Key 只保存在�
 cd worker && npx wrangler deploy
 npx wrangler secret put SUNO_API_KEY   # 或 LYRIA_API_KEY
 npx wrangler secret put HF_TOKEN       # 免费 ACE-Step（HF fine-grained token，仅勾 Inference）
+npx wrangler secret put GEMINI_API_KEY # Gemini 反代密钥（写词主通道；地址/模型可用 GEMINI_BASE / GEMINI_MODEL 覆盖）
+npx wrangler secret put POLLINATIONS_KEY # 写词/TTS 兜底通道
 npx wrangler secret put ACCESS_TOKEN   # 可选：前端注入 window.SONG_STUDIO_CONFIG.token，防陌生人刷免费额度
 npx wrangler secret put UPSTASH_REDIS_REST_URL      # 可选：跨 isolate 原子限流
 npx wrangler secret put UPSTASH_REDIS_REST_TOKEN    # 可选：与上一行配对，未配自动降级内存+KV
@@ -88,9 +92,9 @@ npx wrangler secret put UPSTASH_REDIS_REST_TOKEN    # 可选：与上一行配�
 - `POST /api/lyrics`
   - 请求：`{ prompt }` → 响应 `{ text, model }`（失败时 502，前端会自动退回本地模板）
   - 相同 prompt 的写词结果按 SHA-256 缓存 24h（KV），命中返回 `X-Cache: HIT`
-  - 同一出口被 Polinations 限流（402/429）时直接快速返回，不再换模型重试
+  - 通道顺序：配了 `GEMINI_API_KEY` 先走 Gemini 反代（OpenAI 兼容，默认 `models/gemini-3.5-flash-lite`），401/402/429 或失败自动落到 Pollinations；都不可用才返回 502
 - `GET /api/health`
-  - 响应：`{ ok, service, version, suno, lyria, ace, kv, r2, auth, limits, rateLimitBackend, note }`，前端据此决定「出歌已就绪 / 出歌待配 Key」的显示
+  - 响应：`{ ok, service, version, suno, lyria, ace, gemini, kv, r2, auth, limits, rateLimitBackend, note }`，前端据此决定「出歌已就绪 / 出歌待配 Key」的显示
 
 ### 方式 B：本机开源引擎（免费 / 可离线）
 

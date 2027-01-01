@@ -109,9 +109,10 @@ describe('toProxyUrl', () => {
 // ---- v1.10 原子限流：直接把 worker/index.js 的函数抠出来真跑 ----
 import { readFileSync } from 'node:fs';
 
-function loadWorkerFn(name, fetchImpl = fetch) {
+function loadWorkerFn(name, fetchImpl = fetch, extra = {}) {
   const src = readFileSync(new URL('../worker/index.js', import.meta.url), 'utf8');
-  const start = src.indexOf('async function ' + name + '(');
+  let start = src.indexOf('async function ' + name + '(');
+  if (start < 0) start = src.indexOf('function ' + name + '(');
   if (start < 0) throw new Error('missing ' + name);
   let depth = 0, i = src.indexOf('{', start), bodyStart = i;
   for (; i < src.length; i++) {
@@ -119,8 +120,9 @@ function loadWorkerFn(name, fetchImpl = fetch) {
     else if (src[i] === '}') { depth--; if (depth === 0) break; }
   }
   const code = src.slice(start, i + 1);
-  return new Function('secondsUntilEndOfDay', 'fetch', code + '; return ' + name + ';')(
-    secondsUntilEndOfDay, fetchImpl
+  const extraNames = Object.keys(extra);
+  return new Function('secondsUntilEndOfDay', 'fetch', ...extraNames, code + '; return ' + name + ';')(
+    secondsUntilEndOfDay, fetchImpl, ...extraNames.map(k => extra[k])
   );
 }
 
@@ -152,5 +154,39 @@ describe('checkLimitAtomic', () => {
   it('Redis 故障时返回 null 不阻断请求', async () => {
     const fn = loadWorkerFn('checkLimitAtomic', async () => { throw new Error('network down'); });
     expect(await fn({ UPSTASH_REDIS_REST_URL: 'https://x', UPSTASH_REDIS_REST_TOKEN: 't' }, 'generate', '1.2.3.4', 12)).toBe(null);
+  });
+});
+
+describe('lyricProviders（写词通道顺序）', () => {
+  const fn = loadWorkerFn('lyricProviders', fetch, { POLLINATIONS_BASE: 'https://gen.pollinations.ai' });
+
+  it('配了 GEMINI_API_KEY：Gemini 反代排第一，Pollinations 兜底', () => {
+    const p = fn({ GEMINI_API_KEY: 'g', POLLINATIONS_KEY: 'p' });
+    expect(p.map(x => x.id)).toEqual(['gemini', 'pollinations']);
+    expect(p[0].url).toBe('https://ge.1211.cc.cd/v1/chat/completions');
+    expect(p[0].key).toBe('g');
+    expect(p[0].models).toEqual(['models/gemini-3.5-flash-lite']);
+    expect(p[0].extra.max_tokens).toBe(1500);
+    expect(p[1].url).toBe('https://gen.pollinations.ai/v1/chat/completions');
+    expect(p[1].models).toEqual(['openai/gpt-5.4-nano', 'tencent/hy4.1-flash']);
+  });
+
+  it('没配 Gemini：只有 Pollinations；没配 POLLINATIONS_KEY 走匿名端点', () => {
+    const p = fn({});
+    expect(p.map(x => x.id)).toEqual(['pollinations']);
+    expect(p[0].url).toBe('https://text.pollinations.ai/openai');
+    expect(p[0].key).toBe('');
+    expect(p[0].models).toEqual(['openai', 'openai-fast']);
+  });
+
+  it('GEMINI_BASE / GEMINI_MODEL 可覆盖，地址尾斜杠会去掉', () => {
+    const p = fn({ GEMINI_API_KEY: 'g', GEMINI_BASE: 'https://x.example/v1/', GEMINI_MODEL: 'models/foo' });
+    expect(p[0].url).toBe('https://x.example/v1/chat/completions');
+    expect(p[0].models).toEqual(['models/foo']);
+  });
+
+  it('env 为空也不炸', () => {
+    expect(fn(undefined).map(x => x.id)).toEqual(['pollinations']);
+    expect(fn(null).map(x => x.id)).toEqual(['pollinations']);
   });
 });
