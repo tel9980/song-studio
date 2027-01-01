@@ -1,3 +1,7 @@
 name = "song-studio-api"
 main = "index.js"
 compatibility_date = "2025-01-01"
+
+[[kv_namespaces]]
+binding = "TASKS_KV"
+id = "c82d4a58e0d249bf8e88427d9238f579"

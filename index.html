@@ -4,16 +4,25 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>一语成歌 · 小白AI写歌工作台</title>
-<meta name="description" content="一句话生成整首歌：从灵感到歌词、风格与分轨，零门槛的AI写歌工作台。">
+<meta name="description" content="一句话写成一首歌：AI 写词、歌词 MV、字幕和视频，全部免费，不用懂乐理。">
+<meta name="theme-color" content="#0b0d17">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="一语成歌">
+<meta property="og:title" content="一语成歌 · 一句话写成一首歌">
+<meta property="og:description" content="AI 写词 + 歌词 MV 工坊，免费在线用，不用懂乐理。">
+<meta property="og:url" content="https://mc.1211.cc.cd/">
+<meta property="og:image" content="https://mc.1211.cc.cd/og.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎵</text></svg>">
 <style>
 :root{
   --bg:#0b0d17; --bg2:#111426; --card:#171b31; --card2:#1d2240;
-  --line:#2a3054; --txt:#f2f4ff; --muted:#9aa3c7; --dim:#6f789e;
+  --line:#2a3054; --txt:#f2f4ff; --muted:#9aa3c7; --dim:#8b93bd;
   --p1:#8b5cf6; --p2:#ec4899; --p3:#22d3ee; --ok:#34d399; --warn:#fbbf24;
   --r:18px;
 }
 *{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
 body{
   font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
   background:radial-gradient(900px 500px at 12% -10%,rgba(139,92,246,.20),transparent 60%),
@@ -30,6 +39,7 @@ header{display:flex;align-items:center;justify-content:space-between;padding:24p
 .brand small{display:block;font-size:12px;color:var(--muted);font-weight:400}
 .badge{font-size:12px;color:var(--warn);background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.28);
   padding:6px 12px;border-radius:99px;white-space:nowrap}
+.badge.ok{color:#a7f3d0;background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.35)}
 .hero{text-align:center;padding:36px 0 30px}
 .hero h2{font-size:clamp(28px,5vw,44px);line-height:1.25;font-weight:800;letter-spacing:-1px;
   background:linear-gradient(100deg,#fff 20%,#c4b5fd 60%,#f9a8d4 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
@@ -59,8 +69,9 @@ textarea:focus,input:focus,select:focus{border-color:var(--p1);box-shadow:0 0 0 
 .btn-main:disabled{opacity:.6;cursor:not-allowed;transform:none}
 .btn-ghost{background:#0e1122;border:1px solid var(--line);color:var(--muted);padding:9px 14px;font-size:13px}
 .btn-ghost:hover{color:var(--txt);border-color:var(--p1)}
-.hint{font-size:12px;color:var(--dim);margin-top:7px}
-.presets{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.btn-ghost:disabled{opacity:.6;cursor:not-allowed}
+.hint{font-size:12.5px;color:var(--dim);margin-top:7px}
+.presets{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
 .preset{cursor:pointer;font-size:12px;padding:6px 11px;border-radius:9px;background:rgba(34,211,238,.08);
   border:1px solid rgba(34,211,238,.22);color:#a5f3fc}
 .preset:hover{background:rgba(34,211,238,.18)}
@@ -71,13 +82,22 @@ textarea:focus,input:focus,select:focus{border-color:var(--p1);box-shadow:0 0 0 
 .status .led{width:9px;height:9px;border-radius:50%;background:var(--warn);box-shadow:0 0 10px var(--warn);flex:none}
 .status.ready .led{background:var(--ok);box-shadow:0 0 10px var(--ok)}
 .status.ready{color:#a7f3d0}
+.status #cancelAudio{margin-left:auto;flex:none;padding:6px 12px}
 .lyrics{background:#0e1122;border:1px solid var(--line);border-radius:12px;padding:16px;
-  font-size:14px;white-space:pre-wrap;min-height:150px;color:#e2e8ff;line-height:1.9}
+  font-size:14px;white-space:pre-wrap;min-height:150px;color:#e2e8ff;line-height:1.9;display:block;width:100%}
+.lyrhead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.lyrhead label{margin:0}
+.src{font-size:12px;padding:2px 10px;border-radius:99px;border:1px solid var(--line);white-space:nowrap}
+.src-ai{color:#c4b5fd;border-color:rgba(139,92,246,.45);background:rgba(139,92,246,.12)}
+.src-tpl{color:#fcd34d;border-color:rgba(251,191,36,.35);background:rgba(251,191,36,.1)}
+.btnrow{display:flex;gap:8px;flex-wrap:wrap}
+.nextsteps{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px;font-size:13px;color:var(--muted)}
 .player{display:none;margin-top:16px;padding:16px;border-radius:14px;
   background:linear-gradient(135deg,rgba(139,92,246,.16),rgba(34,211,238,.10));border:1px solid rgba(139,92,246,.35)}
 .player.show{display:block}
 .player audio{width:100%;margin-top:10px;height:42px}
 .songlist{margin-top:22px}
+.songtools{margin-left:auto;display:flex;gap:8px;align-items:center}
 .songitem{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;
   background:#0e1122;border:1px solid var(--line);border-radius:12px;margin-bottom:8px;font-size:13px}
 .songitem b{display:block;font-size:14px}
@@ -94,10 +114,14 @@ details{margin-top:20px;background:rgba(23,27,49,.5);border:1px solid var(--line
 summary{cursor:pointer;font-size:13px;font-weight:700;color:#c4b5fd}
 details pre{background:#0a0c18;border-radius:10px;padding:12px;margin-top:12px;font-size:12px;
   overflow:auto;color:#a5f3fc;line-height:1.6}
+details.adv{padding:12px 16px}
+details.adv .advbody{padding-top:14px}
 footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
 .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(20px);opacity:0;
   background:#1d2240;border:1px solid var(--p1);color:#fff;padding:10px 18px;border-radius:99px;
   font-size:13px;pointer-events:none;transition:.25s;z-index:99}
+.toast.has-act{pointer-events:auto}
+.toast .act{cursor:pointer;margin-left:10px;color:#a5f3fc;text-decoration:underline;font-size:12.5px}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 /* ---- 歌词 MV 工坊 ---- */
 .mv{margin-top:22px}
@@ -119,14 +143,14 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
   <header>
     <div class="brand">
       <div class="logo">🎵</div>
-      <div><h1>一语成歌</h1><small>小白 AI 写歌工作台 · 融合 ACE-Step / YuE / Suno 工作流</small></div>
+      <div><h1>一语成歌</h1><small>小白 AI 写歌工作台 · 写词 / 歌词 MV / 出歌</small></div>
     </div>
-    <div class="badge" id="modeBadge">免费 AI 写词 · 音频引擎已连接</div>
+    <div class="badge" id="modeBadge">正在检查…</div>
   </header>
 
   <div class="hero">
     <h2>一句话，写成一首歌</h2>
-    <p>不用懂乐理、不用装软件：写下心情，挑个风格，免费 AI 当场写完整首歌词，接上引擎就能出带人声的歌。</p>
+    <p>不用懂乐理、不用装软件：写下心情，AI 当场写完整歌词；不需要任何密钥，也能把字幕和 MV 视频做出来。</p>
   </div>
 
   <div class="grid">
@@ -134,78 +158,104 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     <div class="card">
       <div class="section-title"><span class="dot"></span>1. 说说你想写什么歌</div>
       <div class="presets" id="presets"></div>
+      <button class="btn btn-ghost" id="randomIdea" style="margin-bottom:16px">🎲 没想法？随机来一句</button>
       <div class="field">
         <label for="idea">一句话灵感（越具体越好）</label>
         <textarea id="idea" placeholder="例如：毕业那天下着雨，我在站台等一班再也不会来的车，想写成一首温柔又有点遗憾的华语流行……"></textarea>
-        <div class="hint">可以写场景、心情、想对谁说、或者一句想放进歌里的词。</div>
+        <div class="hint">可以写场景、心情、想对谁说、或者一句想放进歌里的词。上面难选的时候点一句现成的也行。</div>
       </div>
-      <div class="field">
-        <label>曲风（点选，可多选）</label>
-        <div class="chips" id="styles"></div>
-      </div>
-      <div class="row">
-        <div class="field">
-          <label for="mood">情绪</label>
-          <select id="mood">
-            <option>温柔治愈</option><option>遗憾怀旧</option><option>热血燃向</option>
-            <option>轻快甜蜜</option><option>孤独深夜</option><option>松弛慵懒</option><option>史诗宏大</option>
-          </select>
+
+      <details class="adv" id="advSet">
+        <summary>更多设置（曲风 / 情绪 / 演唱 / 时长 / 歌名 / 写词方式）—— 都有默认值，可不改</summary>
+        <div class="advbody">
+          <div class="field">
+            <label>曲风（点选，可多选）</label>
+            <div class="chips" id="styles"></div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label for="mood">情绪</label>
+              <select id="mood">
+                <option>温柔治愈</option><option>遗憾怀旧</option><option>热血燃向</option>
+                <option>轻快甜蜜</option><option>孤独深夜</option><option>松弛慵懒</option><option>史诗宏大</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="voice">演唱</label>
+              <select id="voice">
+                <option>女声 · 清澈</option><option>男声 · 低沉</option><option>男女对唱</option>
+                <option>童声</option><option>纯音乐（无人声）</option>
+              </select>
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label for="length">时长</label>
+              <select id="length">
+                <option value="short">约 1 分钟（短歌）</option>
+                <option value="normal" selected>约 2–3 分钟（整首）</option>
+                <option value="long">约 3–4 分钟（完整）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="title">歌名（留空自动起）</label>
+              <input id="title" placeholder="自动根据灵感命名">
+            </div>
+          </div>
+          <div class="field">
+            <label for="lyricMode">写词方式</label>
+            <select id="lyricMode">
+              <option value="ai" selected>✨ AI 写词（免费，需要联网）</option>
+              <option value="local">⚡ 本地模板（秒出、可离线）</option>
+            </select>
+          </div>
         </div>
-        <div class="field">
-          <label for="voice">演唱</label>
-          <select id="voice">
-            <option>女声 · 清澈</option><option>男声 · 低沉</option><option>男女对唱</option>
-            <option>童声</option><option>纯音乐（无人声）</option>
-          </select>
-        </div>
-      </div>
-      <div class="row">
-        <div class="field">
-          <label for="length">时长</label>
-          <select id="length">
-            <option value="short">约 1 分钟（短歌）</option>
-            <option value="normal" selected>约 2–3 分钟（整首）</option>
-            <option value="long">约 3–4 分钟（完整）</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="title">歌名（留空自动起）</label>
-          <input id="title" placeholder="自动根据灵感命名">
-        </div>
-      </div>
-      <div class="field">
-        <label for="lyricMode">写词方式</label>
-        <select id="lyricMode">
-          <option value="ai" selected>✨ 免费 AI 写词（Pollinations，免 Key，需联网）</option>
-          <option value="local">⚡ 本地模板（秒出、可离线）</option>
-        </select>
-      </div>
-      <button class="btn btn-main" id="genBtn">✨ 生成歌词与歌曲方案</button>
-      <div class="hint" style="text-align:center;margin-top:9px">AI 写词免费免 Key；接入音频引擎后同一按钮直接出整首歌</div>
+      </details>
+
+      <button class="btn btn-main" id="genBtn" style="margin-top:18px">✨ 生成歌词与歌曲方案</button>
+      <div class="hint" style="text-align:center;margin-top:9px">AI 写词免费；想听带人声的成曲，需要配一次密钥（见页面底部），不配也能做完 MV</div>
     </div>
 
     <!-- 右：结果 -->
     <div class="card">
       <div class="section-title"><span class="dot"></span>2. 你的歌</div>
-      <div class="status" id="statusBox"><span class="led"></span><span id="statusText">免费 AI 写词已就绪 · 音频引擎待配密钥</span></div>
+      <div class="status" id="statusBox">
+        <span class="led"></span><span id="statusText">正在检查音频引擎…</span>
+        <button class="btn btn-ghost" id="cancelAudio" hidden>取消</button>
+      </div>
       <div class="field">
         <label for="songTitle">歌名</label>
         <input id="songTitle" placeholder="点左侧按钮后自动生成" readonly>
       </div>
       <div class="field">
-        <label for="prompt">给生成引擎的提示词（可改）</label>
-        <textarea id="prompt" style="min-height:76px;font-size:13px" placeholder="自动生成标准提示词，接入引擎后直接送进模型"></textarea>
+        <div class="lyrhead">
+          <label for="lyrics">歌词（可以点进来直接改）</label>
+          <span class="src" id="lyrSource" hidden></span>
+        </div>
+        <textarea class="lyrics" id="lyrics" rows="10" placeholder="写下一句灵感，点「生成歌词与歌曲方案」，这里会出现带 [Verse] / [Chorus] 分段的完整歌词；生成后可以直接在这里改。"></textarea>
+        <div class="hint">改完歌词，下面的 MV 预览会跟着变；分镜要重新点一次生成。</div>
       </div>
-      <div class="field">
-        <label>歌词</label>
-        <div class="lyrics" id="lyrics" data-placeholder="1">写下一句灵感，点「生成歌词与歌曲方案」，这里会出现带 [Verse] / [Chorus] 结构的完整歌词。</div>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <div class="btnrow">
         <button class="btn btn-ghost" id="copyLyrics">复制歌词</button>
         <button class="btn btn-ghost" id="regenBtn">✍️ 换一版词</button>
-        <button class="btn btn-ghost" id="copyPrompt">复制提示词</button>
-        <button class="btn btn-ghost" id="exportBtn">导出 .txt</button>
+        <button class="btn btn-ghost" id="exportBtn">⬇️ 导出 .txt</button>
+        <button class="btn btn-ghost" id="retryAi" hidden>↻ 用 AI 重写</button>
       </div>
+      <div class="nextsteps" id="nextSteps" hidden>
+        <span>下一步：</span>
+        <button class="btn btn-ghost" data-go="player" hidden>🎧 试听成曲</button>
+        <button class="btn btn-ghost" data-go="mv">🎬 做歌词 MV</button>
+        <button class="btn btn-ghost" data-go="srt">⬇️ 下载字幕</button>
+      </div>
+      <details class="adv">
+        <summary>高级：给生成引擎的提示词（一般不用动）</summary>
+        <div class="advbody">
+          <div class="field">
+            <textarea id="prompt" style="min-height:76px;font-size:13px" placeholder="自动生成，接入引擎后直接送进模型"></textarea>
+          </div>
+          <button class="btn btn-ghost" id="copyPrompt">复制提示词</button>
+        </div>
+      </details>
       <div class="player" id="player">
         <div style="font-size:13px;font-weight:700">🎧 成曲试听</div>
         <audio id="audio" controls></audio>
@@ -214,25 +264,33 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
   </div>
 
   <div class="card songlist">
-    <div class="section-title"><span class="dot"></span>我的作品 <span style="font-size:12px;color:var(--dim);font-weight:400">（保存在本机浏览器）</span></div>
+    <div class="section-title"><span class="dot"></span>我的作品
+      <span style="font-size:12px;color:var(--dim);font-weight:400">（只存在这个浏览器里，清缓存会没，建议偶尔导出备份）</span>
+      <span class="songtools">
+        <button class="btn btn-ghost" id="expAll">⬇ 导出备份</button>
+        <label class="btn btn-ghost" style="display:inline-flex;align-items:center;margin:0">⬆ 导入
+          <input id="impAll" type="file" accept=".json,application/json" style="display:none"></label>
+      </span>
+    </div>
     <div id="songList"><div class="empty">还没有作品，先写第一首吧 🎶</div></div>
   </div>
 
   <div class="card mv">
     <div class="section-title"><span class="dot"></span>3. 歌词 MV 工坊
-      <span style="font-size:12px;color:var(--dim);font-weight:400">（逐字点亮 + 分镜脚本，免费，导出可直接进剪映 / 即梦AI / OpenFilm）</span></div>
+      <span style="font-size:12px;color:var(--dim);font-weight:400">（逐字点亮 + 分镜脚本，免费，导出可直接进剪映 / 即梦AI）</span></div>
     <div class="mv-grid">
       <div>
         <canvas id="mvCanvas" width="1280" height="720"></canvas>
         <div class="mvbtns">
           <button class="btn btn-ghost" id="mvUseSong">🎧 用成曲音频</button>
-          <label class="btn btn-ghost" style="display:inline-flex;align-items:center">📁 选本机音频
+          <label class="btn btn-ghost" style="display:inline-flex;align-items:center;margin:0">📁 选本机音频
             <input id="mvFile" type="file" accept="audio/*" style="display:none"></label>
           <button class="btn btn-ghost" id="mvPlay">▶️ 播放预览</button>
           <button class="btn btn-ghost" id="mvRec">⏺ 录制导出 WebM</button>
         </div>
+        <div class="hint" id="mvRecNote" hidden>这个浏览器不支持录制视频。可以直接下载字幕，拖进剪映做视频。</div>
         <audio id="mvAudio" controls style="width:100%;margin-top:12px"></audio>
-        <div class="hint">没有音频也能预览（按歌曲时长自动推进）；录制的 WebM 可直接拖进剪映，有音频则带音轨。</div>
+        <div class="hint">没有音频也能预览（按歌曲时长自动推进）；有本机音频的话，录出来的视频会带声音。</div>
       </div>
       <div>
         <div class="field">
@@ -244,7 +302,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
         </div>
         <div class="mvbtns">
           <button class="btn btn-ghost" id="mvStory">🎬 生成 MV 分镜脚本</button>
-          <button class="btn btn-ghost" id="mvSrt">⬇️ 下载 SRT 字幕</button>
+          <button class="btn btn-ghost" id="mvSrt">⬇️ 下载字幕（SRT）</button>
           <button class="btn btn-ghost" id="mvCopyStory">复制分镜</button>
         </div>
         <div id="storyboard"><div class="empty">先写好歌词，再点「生成 MV 分镜脚本」🎬</div></div>
@@ -253,18 +311,19 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
   </div>
 
   <div class="steps">
-    <div class="step"><div class="n">STEP 01</div><h4>写一句话</h4><p>把心情、场景或故事告诉我，不需要任何乐理知识。</p></div>
-    <div class="step"><div class="n">STEP 02</div><h4>AI 写词</h4><p>免费 AI 按歌名、曲风与主歌/副歌结构写完整歌词（也支持离线模板）。</p></div>
-    <div class="step"><div class="n">STEP 03</div><h4>一键成曲</h4><p>音频 Worker 已部署，填入 Suno / Lyria 密钥或接本机 ACE-Step / YuE2 后直接出整首歌。</p></div>
-    <div class="step"><div class="n">STEP 04</div><h4>歌词 MV</h4><p>逐字点亮预览 + 分镜脚本 + SRT 字幕；画面去即梦AI生成，成片用剪映免费合成，或本机跑 OpenFilm。</p></div>
+    <div class="step"><div class="n">STEP 01</div><h4>写一句话</h4><p>把心情、场景或故事写下来，不需要任何乐理知识。</p></div>
+    <div class="step"><div class="n">STEP 02</div><h4>AI 写词</h4><p>AI 按曲风和情绪写完整首歌词，不满意可以点「换一版词」，也可以直接改。</p></div>
+    <div class="step"><div class="n">STEP 03</div><h4>做歌词 MV（免费）</h4><p>逐字点亮预览 + 分镜脚本 + 字幕；画面去即梦AI生成，成片用剪映免费合成。</p></div>
+    <div class="step"><div class="n">STEP 04</div><h4>想听成曲？</h4><p>在页面底部配一次密钥，生成时就会自动出带人声的整首歌。</p></div>
   </div>
 
   <details>
-    <summary>⚙️ 免费方案与音频引擎配置</summary>
+    <summary>⚙️ 免费方案与音频引擎配置（进阶，小白可以先跳过）</summary>
     <p style="font-size:13px;color:var(--muted);margin-top:10px">
-      写词已接入免 Key 的 <code>https://text.pollinations.ai/openai</code>（浏览器直连，CORS 开放），失败自动回退本地模板。<br>
+      打开页面会自动检查音频引擎：如果没配密钥，页面顶部会提示「出歌待配 Key」，此时写词和 MV 功能照常可用。<br>
+      写词走免费 AI（浏览器直连，另外也有同域代理，失败会自动回退本地模板）。<br>
       音频已部署 Cloudflare Worker <code>https://song-studio-api.tel9980-fb9.workers.dev</code>（标准 <code>POST /api/generate</code> + <code>GET /api/task/:id</code>）。
-      在 <b>Worker Settings → Secrets</b> 配任意密钥即可真正出歌；不配时免费写词照常可用：
+      在 <b>Worker Settings → Secrets</b> 配任意密钥即可真正出歌：
     </p>
     <pre>① Suno 兼容 API：SUNO_API_KEY（可选 SUNO_API_BASE / SUNO_MODEL）
    Worker 自动提交并轮询 /api/task/:id 直至拿到音频地址
@@ -279,12 +338,12 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     <p style="font-size:13px;color:var(--muted);margin-top:12px">
       <b>免费做 MV 的组合（均为手动操作，本站只输出脚本与素材）：</b><br>
       · <b>剪映 + 妙音AI / 即梦AI</b>：剪映（免费）做字幕合成，即梦AI（每日免费积分）出分镜画面，妙音AI出无版权配乐；<br>
-      · <b>OpenFilm</b>（开源 MIT，12k+ Star，本地免费）：AI 剪辑 Agent，支持逐字动画字幕，桌面版或 <code>npx skills add openfilm/openfilm</code>（需 Node 22.2+ 与 ffmpeg）；<br>
-      · 本页的「歌词 MV 工坊」可导出 SRT 字幕与分镜提示词，直接喂给上面任意一套流程。
+      · <b>OpenFilm</b>（开源 MIT，本地免费）：AI 剪辑 Agent，支持逐字动画字幕，桌面版或 <code>npx skills add openfilm/openfilm</code>（需 Node 22.2+ 与 ffmpeg）；<br>
+      · 本页的「歌词 MV 工坊」可导出字幕与分镜提示词，直接喂给上面任意一套流程。
     </p>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.3（AI 写词 + 音频 Worker + 歌词 MV）</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.4（AI 写词 + 音频 Worker + 歌词 MV）</footer>
 </div>
 <div class="toast" id="toast"></div>
 

@@ -2,7 +2,9 @@
 
 一句话生成整首歌：无需乐理、无需装软件，输入灵感即可自动完成歌名、曲风提示词、主歌/副歌/桥段结构与完整歌词；接入生成引擎后，同一按钮直接出带人声的整首音频。
 
-**v1.3 已内置免费 AI 写词 + 音频 Worker + 歌词 MV 工坊**：写词浏览器直连 `https://text.pollinations.ai/openai`（免 Key、CORS 开放、实测通过），支持「换一版词」；网络不可用或接口限流时自动回退本地模板。音频 Worker 已部署，填入密钥即可一键出歌。歌词 MV 工坊把歌词做成一页「逐字点亮」预览，并能导出 SRT 字幕、WebM 视频与分镜脚本（含即梦AI 提示词）。
+**v1.4（小白友好版）**：首屏状态按引擎真实情况显示（`GET /api/health` 返回 `suno`/`lyria` 才提示「出歌已就绪」，否则老实写「出歌待配 Key」）；把 Pollinations / Worker / WebM / SRT 这类术语收进「进阶」折叠区；歌词改成可直接编辑的输入框，改完 MV 时间轴自动跟着变；AI 写词失败时打上「本地模板」徽标，并给「↻ 用 AI 重写」的重试入口；生成后给出「试听 / 做 MV / 下载字幕」下一步按钮；出歌过程显示已等秒数并支持取消；作品删除可撤销、支持 JSON 导出/导入、刷新自动载入最近一首；手机不支持录制时隐藏录制按钮、直接引导「下载字幕 + 剪映」；新增同域 `POST /api/lyrics` 写词代理、KV 任务表、og:image 分享封面与 Service Worker 离线缓存。
+
+**v1.3**：内置免费 AI 写词 + 音频 Worker + 歌词 MV 工坊。写词浏览器直连 `https://text.pollinations.ai/openai`（免 Key，失败自动回退本地模板，注意匿名免费档有「每网络每 45 秒 1 次」的限流）。音频 Worker 已部署，填入密钥即可一键出歌。歌词 MV 工坊把歌词做成一页「逐字点亮」预览，并能导出 SRT 字幕、WebM 视频与分镜脚本（含即梦AI 提示词）。
 
 ## 当前状态
 
@@ -57,6 +59,12 @@ npx wrangler secret put SUNO_API_KEY   # 或 LYRIA_API_KEY
   - 响应：`{ audioUrl: "https://...mp3" }` 或 `{ taskId: "..." }`
 - `GET /api/task/:id`
   - 响应：`{ status: "pending|done|failed", audioUrl?: "https://...mp3", error?: "..." }`
+  - 任务表优先存 KV（binding `TASKS_KV`，见 `worker/wrangler.toml`），没配 KV 时自动退回 isolate 内存 Map
+- `POST /api/lyrics`
+  - 请求：`{ prompt }` → 响应 `{ text, model }`（失败时 502，前端会自动退回本地模板）
+  - 同一出口被 Polinations 限流（402/429）时直接快速返回，不再换模型重试
+- `GET /api/health`
+  - 响应：`{ ok, service, suno, lyria, kv, note }`，前端据此决定「出歌已就绪 / 出歌待配 Key」的显示
 
 ### 方式 B：本机开源引擎（免费 / 可离线）
 
