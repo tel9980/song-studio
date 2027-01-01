@@ -25,7 +25,10 @@ if ! git diff --cached --quiet; then
 fi
 git push origin HEAD
 SHA="$(git rev-parse --short HEAD)"
-node "$WRANGLER" pages deploy . --project-name song-studio --branch main --commit-hash "$SHA"
+for i in 1 2 3 4 5; do
+  if node "$WRANGLER" pages deploy . --project-name song-studio --branch main --commit-hash "$SHA"; then break; fi
+  echo "Pages 部署重试 $i/5…"; sleep 3
+done
 
 # 4) 等待 Pages 站点带上新构建戳
 SITE="${SITE:-https://mc.1211.cc.cd}"
