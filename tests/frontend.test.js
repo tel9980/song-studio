@@ -8,7 +8,7 @@ import { describe, it, expect } from 'vitest';
 // 直接测真实实现（lib/song-utils.js），不再在这里复制一份
 import { lyricWeight, lyricSignature, fmtClock, srtTime, esc, hash,
   buildTimeline, parseTimestamp, parseSubtitleTimeline, mapSubtitleOverride,
-  isCorsSafeAudioUrl } from '../lib/song-utils.js';
+  isCorsSafeAudioUrl, friendlyEngineError } from '../lib/song-utils.js';
 
 describe('lyricWeight', () => {
   it('中文权重高于英文', () => {
@@ -151,5 +151,31 @@ describe('mapSubtitleOverride（v1.10 + 下标去重修复）', () => {
   it('空输入返回空结果', () => {
     expect(mapSubtitleOverride([], [], 10)).toEqual({ ov: [], used: 0 });
     expect(mapSubtitleOverride(null, null, 10)).toEqual({ ov: [], used: 0 });
+  });
+});
+
+
+describe('friendlyEngineError（v1.14 报错翻成人话）', () => {
+  it('免费 GPU 被占用', () => {
+    expect(friendlyEngineError('ACE 上游报错（免费 GPU 可能被占用或配额用尽），稍后再试'))
+      .toContain('公共 GPU 正忙');
+  });
+  it('提交/取结果失败', () => {
+    expect(friendlyEngineError('ACE 提交失败（已重试）：HTTP 503')).toContain('暂时连不上');
+    expect(friendlyEngineError('ACE 取结果失败 HTTP 502')).toContain('暂时连不上');
+  });
+  it('次数用完', () => {
+    expect(friendlyEngineError('今日出歌次数已用完，明天再来')).toContain('明天 0 点重置');
+    expect(friendlyEngineError('HTTP 429')).toContain('明天 0 点重置');
+  });
+  it('网络错误', () => {
+    expect(friendlyEngineError('TypeError: Failed to fetch')).toContain('网络不太稳');
+  });
+  it('超时', () => {
+    expect(friendlyEngineError('AbortSignal timeout')).toContain('等太久');
+  });
+  it('未知错误原样保留并截断，空值兜底', () => {
+    expect(friendlyEngineError('Error: 奇怪的错误')).toBe('奇怪的错误');
+    expect(friendlyEngineError('')).toBe('出歌没成功');
   });
 });

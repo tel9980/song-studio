@@ -16,7 +16,7 @@
   // 纯工具函数统一放在 lib/song-utils.js（测试也测同一份，不再各写一套）
   const U = window.SongUtils || {};
   const { esc, hash, pick, shuffle, fmtClock, srtTime, parseLyrics, buildTimeline,
-    parseSubtitleTimeline, mapSubtitleOverride, lyricSignature } = U;
+    parseSubtitleTimeline, mapSubtitleOverride, lyricSignature, friendlyEngineError } = U;
 
   const STYLES = ['华语流行', '民谣', 'R&B', '说唱', '电子舞曲', '摇滚', '古风', '爵士', 'Lo-fi', 'City Pop', '抒情慢歌', '国风'];
   const PRESETS = [
@@ -334,17 +334,6 @@
     if (!parts.length) { el.hidden = true; return; }
     el.hidden = false;
     el.textContent = '今日免费额度（每 IP 每天 0 点重置）：' + parts.join(' · ');
-  }
-
-  /** 把引擎/网络的技术报错翻译成人话 */
-  function friendlyEngineError(raw) {
-    const msg = String(raw || '').replace(/^Error:\s*/i, '').trim();
-    if (/ACE 上游报错|配额用尽|被占用/.test(msg)) return '免费出歌的公共 GPU 正忙，等一会儿再试（本次不扣次数）';
-    if (/ACE 提交失败|ACE 未返回|ACE 取结果失败/.test(msg)) return '免费出歌服务暂时连不上，稍后再试（本次不扣次数）';
-    if (/次数已用完|429/.test(msg)) return '今天的免费出歌次数用完了，明天 0 点重置';
-    if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) return '网络不太稳，连不上出歌服务，稍后再试';
-    if (/超时|timeout/i.test(msg)) return '等太久了，免费 GPU 可能排队较长，稍后再试';
-    return msg.slice(0, 140) || '出歌没成功';
   }
 
   async function checkHealth() {
