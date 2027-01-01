@@ -2041,7 +2041,7 @@
         if (cur && ($('lyrics').value || '').trim()) {
           return toast('这首歌还没有成曲音频 —— 点右边按钮出歌（约 10–40 秒）', {
             label: '🎧 现在就出歌',
-            fn: () => runEngine(cur, 0)
+            fn: () => { const s = ensureCurrentSong(); if (s) runEngine(s, 0); }
           });
         }
         return toast('还没有成曲音频：先在上面写好歌词（或点「📁 选本机音频」选一首本地音频）');
