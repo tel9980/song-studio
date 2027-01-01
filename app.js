@@ -463,25 +463,39 @@
     if (row) row.hidden = !hasLyrics;
   }
 
-  /* 用户可能只手动敲了歌词、没点过「生成」：这时 state.current 还是空的。
-     出歌需要 title/prompt/lyrics 等字段，这里按当前表单补一个最小歌曲对象。 */
+  /* 出歌需要 title/prompt/lyrics 等字段，而 state.current 可能：
+     ① 还没有（用户只手动敲了歌词、没点过「生成」）
+     ② 是分享页载入的（只有 title/lyrics，没有 prompt）
+     这里按当前表单把缺的字段补齐，保证「出这首歌」按钮点下去一定能发出去。 */
   function ensureCurrentSong() {
-    if (state.current) return state.current;
     const lyrics = ($('lyrics').value || '').trim();
-    if (!lyrics) return null;
+    const cur = state.current;
+    if (!cur && !lyrics) return null;
     const idea = $('idea').value.trim();
     const styles = state.styles.size ? [...state.styles] : ['华语流行'];
     const mood = $('mood').value, voice = $('voice').value, length = $('length').value;
-    const title = ($('songTitle').value || '').trim() || makeTitle(idea || lyrics.slice(0, 12), Date.now());
-    const song = {
-      id: Date.now(), title, idea, styles, mood, voice, length, lyrics,
-      prompt: ($('prompt').value || '').trim() || buildPrompt(title, idea, styles, mood, voice, length),
-      source: 'manual', createdAt: new Date().toLocaleString('zh-CN')
-    };
-    $('songTitle').value = title;
-    state.current = song;
-    state.songs.unshift(song);
-    saveSongs(); renderSongs();
+    let song = cur;
+    if (!song) {
+      const title = ($('songTitle').value || '').trim() || makeTitle(idea || lyrics.slice(0, 12), Date.now());
+      song = { id: Date.now(), title, idea, styles, mood, voice, length, lyrics, source: 'manual', createdAt: new Date().toLocaleString('zh-CN') };
+      $('songTitle').value = title;
+      state.current = song;
+      state.songs.unshift(song);
+      saveSongs(); renderSongs();
+    } else {
+      if (!song.lyrics && lyrics) song.lyrics = lyrics;
+      if (!song.title) song.title = ($('songTitle').value || '').trim() || makeTitle(idea || lyrics.slice(0, 12), Date.now());
+      if (!Array.isArray(song.styles) || !song.styles.length) song.styles = styles;
+      if (!song.mood) song.mood = mood;
+      if (!song.voice) song.voice = voice;
+      if (!song.length) song.length = length;
+      if (!song.idea) song.idea = idea;
+    }
+    if (!song.prompt || !String(song.prompt).trim()) {
+      song.prompt = ($('prompt').value || '').trim()
+        || buildPrompt(song.title, song.idea || '', song.styles || styles, song.mood || mood, song.voice || voice, song.length || length);
+      $('prompt').value = song.prompt;
+    }
     $('nextSteps').hidden = false;
     syncNextSteps();
     return song;
