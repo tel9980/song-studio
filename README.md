@@ -16,11 +16,13 @@
 
 **v1.9（限流/重试/缓存修复版）**：修掉限流计数器 KV TTL（原 90 秒，导致「每日限额」实际每 90 秒重置），改为覆盖整个自然天；TTS 拆出独立日限额（20 次/天，不再与写词抢额度）并按 text+voice+model 缓存到 KV（同文本 24 小时内不再计费、不再调上游）；任务记录 TTL 从 1 小时提到 2 小时（长任务不再 404）；写词/TTS 对 5xx 与网络抖动加 1 次退避重试（402/429 仍快速失败）；所有 JSON 响应带 `X-Request-Id`，前端 TTS 报错时会附上请求号，方便对 Cloudflare 日志。
 
+**v1.10（MP4 导出 / 动效模板 / 限流加固 / 时间轴对齐）**：歌词 MV 改用 [CCapture.js](https://github.com/spite/ccapture.js) 虚拟时钟 + WebCodecs 固定帧率导出 **MP4**（支持把成曲解码为 AudioBuffer 混入音轨；不支持 WebCodecs 的浏览器自动回退 WebM）；音频地址统一按同源或 Worker `/api/audio`、`/api/file/audio/` 判定加 `crossOrigin="anonymous"`，R2 归档也返回 `Access-Control-Expose-Headers`，解决跨域音频污染画布导致「录出来无声」；MV 新增 5 套动效主题（星夜霓虹 / 暖阳胶片 / 深海静谧 / 国风墨韵 / 极简黑白），样式与 Canvas 绘制解耦；时间轴加入句间呼吸间隙与标点停顿，支持边播「打点」及粘贴 SRT / LRC 一键对齐；可选配 `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` 启用跨 isolate 原子限流（未配则沿用内存 + KV，失败自动降级）。
+
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。
-- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `HF_TOKEN`（免费 ACE-Step 引擎，已配好）或 `SUNO_API_KEY` / `LYRIA_API_KEY` 后自动一键出歌。配 `POLLINATIONS_KEY` 后 AI 写词走带密钥通道（绕开匿名 402 限额），页面「🗣 语音试听」可用；日限流为出歌 12 次 / 写词 40 次 / 语音试听 20 次（按 IP，按自然天重置）。
-- **歌词 MV 工坊（纯前端）**：Canvas 16:9 逐字点亮歌词预览（用成曲音频或本机音频驱动，无音频时按歌曲时长自动推演）；`MediaRecorder` 录制导出 WebM；免费 AI 为每句歌词生成分镜 + 即梦AI 提示词（失败时回退本地模板）；下载 SRT 字幕可直接导入剪映 / OpenFilm。
+- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `HF_TOKEN`（免费 ACE-Step 引擎，已配好）或 `SUNO_API_KEY` / `LYRIA_API_KEY` 后自动一键出歌。配 `POLLINATIONS_KEY` 后 AI 写词走带密钥通道（绕开匿名 402 限额），页面「🗣 语音试听」可用；日限流为出歌 12 次 / 写词 40 次 / 语音试听 20 次（按 IP，按自然天重置；配置 Upstash Redis 后为跨 isolate 原子计数）。
+- **歌词 MV 工坊（纯前端）**：Canvas 16:9 逐字点亮歌词预览（用成曲音频或本机音频驱动，无音频时按歌曲时长自动推演）；CCapture 固定帧率导出 MP4（含音轨，旧浏览器回退 WebM）；5 套 MV 动效主题；支持打点 / 粘贴 SRT·LRC 对齐歌词时间轴；免费 AI 为每句歌词生成分镜 + 即梦AI 提示词（失败时回退本地模板）；下载 SRT 字幕可直接导入剪映 / OpenFilm。
 - **免费做 MV 的组合**：剪映 + 妙音AI / 即梦AI（全程免费），或开源 MIT 的 [OpenFilm](https://github.com/openfilm/openfilm)（本地免费、逐字动画字幕，桌面版或 `npx skills add openfilm/openfilm`）。
 - **关于免费整首音频**：Cloudflare Workers AI 无音乐生成模型；Hugging Face 免费 Space 的匿名 API 受 ZeroGPU 时长/安全校验限制，但拿到一个 HF 账号 token（`X-HF-Authorization: Bearer ...`）后即可免费调用 ACE-Step Space 出带人声的整首歌（v1.5 已接好，公共 GPU 偶有排队）；更稳的免费方案仍是本机 GPU（ACE-Step-1.5 / YuE）。
 
@@ -32,6 +34,9 @@
 | 本地流式极速出歌 | [ACE-Music/ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash) |
 | 可控编曲 / 零样本翻唱 | [multimodal-art-projection/YuE](https://github.com/multimodal-art-projection/YuE) |
 | 云端商业 API 封装 | [gcui-art/suno-api](https://github.com/gcui-art/suno-api) |
+| 固定帧率 Canvas 录制 / MP4 | [spite/ccapture.js](https://github.com/spite/ccapture.js)、[dmnsgn/canvas-record](https://github.com/dmnsgn/canvas-record) |
+| 歌词动效计时模型 | [YoshiWalsh/lyrsync](https://github.com/YoshiWalsh/lyrsync) |
+| Serverless 原子限流 | [upstash/ratelimit-js](https://github.com/upstash/ratelimit-js) |
 | 人声合成 / 分轨 | [MoonInTheRiver/DiffSinger](https://github.com/MoonInTheRiver/DiffSinger)、[stemdeckapp/stemdeck](https://github.com/stemdeckapp/stemdeck) |
 
 ## 本地运行
@@ -62,6 +67,8 @@ cd worker && npx wrangler deploy
 npx wrangler secret put SUNO_API_KEY   # 或 LYRIA_API_KEY
 npx wrangler secret put HF_TOKEN       # 免费 ACE-Step（HF fine-grained token，仅勾 Inference）
 npx wrangler secret put ACCESS_TOKEN   # 可选：前端注入 window.SONG_STUDIO_CONFIG.token，防陌生人刷免费额度
+npx wrangler secret put UPSTASH_REDIS_REST_URL      # 可选：跨 isolate 原子限流
+npx wrangler secret put UPSTASH_REDIS_REST_TOKEN    # 可选：与上一行配对，未配自动降级内存+KV
 ```
 
 接口协议：
@@ -81,7 +88,7 @@ npx wrangler secret put ACCESS_TOKEN   # 可选：前端注入 window.SONG_STUDI
   - 相同 prompt 的写词结果按 SHA-256 缓存 24h（KV），命中返回 `X-Cache: HIT`
   - 同一出口被 Polinations 限流（402/429）时直接快速返回，不再换模型重试
 - `GET /api/health`
-  - 响应：`{ ok, service, version, suno, lyria, ace, kv, r2, auth, limits, note }`，前端据此决定「出歌已就绪 / 出歌待配 Key」的显示
+  - 响应：`{ ok, service, version, suno, lyria, ace, kv, r2, auth, limits, rateLimitBackend, note }`，前端据此决定「出歌已就绪 / 出歌待配 Key」的显示
 
 ### 方式 B：本机开源引擎（免费 / 可离线）
 

@@ -325,8 +325,13 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
           <button class="btn btn-ghost" id="mvUseSong">🎧 用成曲音频</button>
           <label class="btn btn-ghost" style="display:inline-flex;align-items:center;margin:0">📁 选本机音频
             <input id="mvFile" type="file" accept="audio/*" style="display:none"></label>
+          <label class="hints" style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--dim)">动效
+            <select id="mvTheme" style="padding:7px 10px;font-size:12.5px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px">
+              <option>星夜霓虹</option><option>暖阳胶片</option><option>深海静谧</option><option>国风墨韵</option><option>极简黑白</option>
+            </select>
+          </label>
           <button class="btn btn-ghost" id="mvPlay">▶️ 播放预览</button>
-          <button class="btn btn-ghost" id="mvRec">⏺ 录制导出 WebM</button>
+          <button class="btn btn-ghost" id="mvRec">⏺ 导出 MP4</button>
           <button class="btn btn-ghost" id="mvRecCancel" hidden>⏹ 停止录制</button>
         </div>
         <div class="recprogress" id="mvRecProgress" hidden><span id="mvRecText">录制中…</span><div class="recbar"><i id="mvRecBar"></i></div></div>
@@ -336,11 +341,15 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
         <details class="adv" style="margin-top:12px">
           <summary>⏱ 字幕时间轴对不齐？手动微调每句起止秒数</summary>
           <div class="tlpanel">
-            <div class="hint" style="margin-top:0">按歌词字数自动分配时间是估算值；听完觉得哪句早了/晚了，可以直接改秒数，字幕和 MV 会一起更新。</div>
+            <div class="hint" style="margin-top:0">按歌词字数 + 句末停顿自动分配时间（估算值）。可以边播边点「打点」、直接改秒数，或粘贴 SRT / LRC 一键对齐；字幕和 MV 会一起更新。</div>
             <div id="tlEditor"></div>
             <div class="tlbar">
               <button class="btn btn-ghost" id="tlApply">✅ 应用时间轴</button>
               <button class="btn btn-ghost" id="tlReset">↻ 恢复自动</button>
+            </div>
+            <div class="tlbar" style="margin-top:8px">
+              <textarea id="tlText" rows="3" placeholder="粘贴 SRT（00:12,500 --> 00:15,200）或 LRC（[00:12.50]歌词），点「按字幕对齐」" style="flex:1;min-width:180px;padding:8px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px;font-size:12px"></textarea>
+              <button class="btn btn-ghost" id="tlImport">📥 按字幕对齐</button>
             </div>
           </div>
         </details>
@@ -406,11 +415,12 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     </p>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.9（AI 写词 + 免费出歌 + 歌词语音试听 + 歌词 MV）</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.10（AI 写词 + 免费出歌 + 歌词语音试听 + 歌词 MV）</footer>
 </div>
 <div class="toast" id="toast"></div>
 
-<script src="app.js?v=20270101065656"></script>
-<script>if('serviceWorker' in navigator && /^https?:/.test(location.protocol)) navigator.serviceWorker.register('./sw.js?v=20270101065656').catch(()=>{});</script>
+<script src="vendor/ccapture.umd.min.js"></script>
+<script src="app.js?v=20270101113209"></script>
+<script>if('serviceWorker' in navigator && /^https?:/.test(location.protocol)) navigator.serviceWorker.register('./sw.js?v=20270101113209').catch(()=>{});</script>
 </body>
 </html>

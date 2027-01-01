@@ -1,4 +1,4 @@
-/* 一语成歌 · 前端逻辑 v1.9（零依赖） */
+/* 一语成歌 · 前端逻辑 v1.10（CCapture MP4 + MV 动效模板 + 时间轴对齐） */
 (function () {
   'use strict';
 
@@ -26,11 +26,48 @@
     return Object.assign({ 'Content-Type': 'application/json' }, AUTH_TOKEN ? { Authorization: 'Bearer ' + AUTH_TOKEN } : {});
   }
 
+  // 只有同源 Worker 代理出来的音频带 CORS 头，可以安全启用 crossOrigin 以捕获音轨
+  function isCorsSafeAudioUrl(url, base) {
+    if (typeof url !== 'string' || !url) return false;
+    try {
+      const u = new URL(url, location.href);
+      const b = new URL(base || API_BASE || location.origin, location.href);
+      if (u.origin === location.origin) return true;
+      if (base && u.origin === b.origin) {
+        return u.pathname.startsWith('/api/audio') || u.pathname.startsWith('/api/file/audio/');
+      }
+      return false;
+    } catch { return false; }
+  }
+
+  function setMvCrossOrigin(el, url) {
+    if (!el) return;
+    if (isCorsSafeAudioUrl(url, API_BASE)) el.crossOrigin = 'anonymous';
+    else el.removeAttribute('crossorigin');
+  }
+
   function loadSongs() {
     try { return JSON.parse(localStorage.getItem('song_studio_songs') || '[]'); } catch { return []; }
   }
+  const MAX_SONGS = 30;
+  const MAX_LYRIC_CHARS = 5000; // 单首歌词上限，防止单首撑爆 localStorage
   function saveSongs() {
-    try { localStorage.setItem('song_studio_songs', JSON.stringify(state.songs.slice(0, 30))); } catch {}
+    try {
+      // LRU：新生成的排前面，超出上限从尾部淘汰
+      let list = state.songs.slice(0, MAX_SONGS);
+      // 歌词截断，防止单首过大
+      list = list.map(s => Object.assign({}, s, {
+        lyrics: String(s.lyrics || '').slice(0, MAX_LYRIC_CHARS),
+        prompt: String(s.prompt || '').slice(0, 2000)
+      }));
+      localStorage.setItem('song_studio_songs', JSON.stringify(list));
+    } catch (e) {
+      // 空间不足：砍掉最老的一半再试
+      try {
+        const half = Math.max(1, Math.floor(state.songs.length / 2));
+        localStorage.setItem('song_studio_songs', JSON.stringify(state.songs.slice(0, half).map(s => Object.assign({}, s, { lyrics: String(s.lyrics || '').slice(0, MAX_LYRIC_CHARS) }))));
+      } catch { /* 放弃 */ }
+    }
   }
   const DRAFT_KEY = 'song_studio_draft';
   function loadDraft() { try { return JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null'); } catch { return null; } }
@@ -268,16 +305,26 @@
     });
 
     // 歌词可以直接改：改完 MV 时间轴跟着变
+    // 只在段落结构（行数 / 段落标签）变化时才清空分镜，局部改字不动分镜
     let lyricsTimer = 0;
+    let lastLyricSig = lyricSignature($('lyrics').value);
+    function lyricSignature(text) {
+      // 只看段落标签 + 非空行数，忽略标点、空格变化
+      const lines = String(text || '').split('\n').map(s => s.trim()).filter(Boolean);
+      const tags = lines.filter(l => /^\[([^\]]+)\]$/.test(l)).map(l => l.replace(/^\[|[\]·].*$/g, ''));
+      return tags.join('|') + ':' + lines.filter(l => !/^\[([^\]]+)\]$/.test(l)).length;
+    }
     $('lyrics').addEventListener('input', () => {
       clearTimeout(lyricsTimer);
       lyricsTimer = setTimeout(() => {
         if (state.current) state.current.lyrics = $('lyrics').value;
         if (mv.playing) return;
-        if (mv.story.length) {
+        const sig = lyricSignature($('lyrics').value);
+        if (sig !== lastLyricSig && mv.story.length) {
           mv.story = [];
-          $('storyboard').innerHTML = '<div class="empty">歌词改过了，点「生成 MV 分镜脚本」重新生成 🎬</div>';
+          $('storyboard').innerHTML = '<div class="empty">歌词结构变了，点「生成 MV 分镜脚本」重新生成 🎬</div>';
         }
+        lastLyricSig = sig;
         mvRefreshTimeline(); drawMv(0);
         renderTlEditor();
       }, 250);
@@ -286,6 +333,20 @@
 
     $('expAll').addEventListener('click', exportAll);
     $('impAll').addEventListener('change', importAll);
+
+    // 快捷键：Ctrl/Cmd+Enter 生成歌词，Space 播放/暂停，Esc 取消出歌
+    document.addEventListener('keydown', e => {
+      if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT') {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); $('genBtn').click(); return; }
+      }
+      if (e.key === ' ' && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'INPUT' && e.target.tagName !== 'SELECT') {
+        e.preventDefault();
+        if (state.current && state.current.audioUrl) { $('audio').play().catch(() => {}); }
+        else if ($('mvAudio').src) { $('mvPlay').click(); }
+        else { $('mvPlay').click(); }
+      }
+      if (e.key === 'Escape' && engineCtl) { $('cancelAudio').click(); }
+    });
 
     initMv();
     renderSongs();
@@ -328,9 +389,16 @@
   }
 
   // AI 写词被限流时，记住冷却时间，别让按钮一直转圈
+  // 阶梯冷却：连续失败时冷却越来越久，避免用户狂点按钮反复撞 429
   let aiDownUntil = 0;
+  let aiFailStreak = 0;
   function aiLimited(text) {
     return /402|429|FREE_LIMIT|Free limit|限流|too many/i.test(String(text || ''));
+  }
+  function aiCoolDown() {
+    const base = 60000; // 1 分钟起步
+    const cooldown = base * Math.pow(2, Math.min(aiFailStreak, 4)); // 1m → 2m → 4m → 8m → 16m
+    aiDownUntil = Date.now() + cooldown;
   }
   function fetchTimed(url, opts, ms) {
     const ctrl = new AbortController();
@@ -350,8 +418,8 @@
         }, 20000);
         const d = await res.json().catch(() => null);
         const text = (d && d.text || '').trim();
-        if (res.ok && text.length >= 20) return text;
-        if (aiLimited((d && d.error) || res.status)) { aiDownUntil = Date.now() + 45000; throw new Error('AI 暂时被限流'); }
+        if (res.ok && text.length >= 20) { aiFailStreak = 0; return text; }
+        if (aiLimited((d && d.error) || res.status)) { aiCoolDown(); throw new Error('AI 暂时被限流'); }
       } catch (e) { lastErr = e; if (aiDownUntil > Date.now()) throw lastErr; }
     }
     for (const model of AI_MODELS) {
@@ -360,16 +428,17 @@
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ model, messages: [{ role: 'user', content: userPrompt }] })
         }, 25000);
-        if (!res.ok) {
-          if (res.status === 402 || res.status === 429) { aiDownUntil = Date.now() + 45000; throw new Error('AI 暂时被限流'); }
-          throw new Error('HTTP ' + res.status);
-        }
-        const data = await res.json();
-        const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-        const clean = (text || '').trim();
-        if (!clean || clean.length < 20) throw new Error('返回内容过短');
-        return clean.replace(/^```[\w]*\s*/m, '').replace(/\s*```$/m, '').trim();
-      } catch (e) { lastErr = e; if (aiDownUntil > Date.now()) break; }
+          if (!res.ok) {
+            if (res.status === 402 || res.status === 429) { aiCoolDown(); throw new Error('AI 暂时被限流'); }
+            throw new Error('HTTP ' + res.status);
+          }
+          const data = await res.json();
+          const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+          const clean = (text || '').trim();
+          if (!clean || clean.length < 20) throw new Error('返回内容过短');
+          aiFailStreak = 0;
+          return clean.replace(/^```[\w]*\s*/m, '').replace(/\s*```$/m, '').trim();
+        } catch (e) { lastErr = e; aiFailStreak++; if (aiDownUntil > Date.now()) break; }
     }
     throw lastErr || new Error('AI 不可用');
   }
@@ -514,9 +583,10 @@
     state.songs.unshift(state.current);
     saveSongs(); renderSongs();
 
+    // 不自动触发出歌：用户可能只想写歌词做 MV，不一定要等 10-40 秒出歌
     if (state.engineReady) {
-      try { await callEngine(state.current); }
-      catch (e) { handleEngineError(e); }
+      toast('歌词写好了 🎶', { label: '🎧 现在就出歌', fn: () => { if (state.current) callEngine(state.current).catch(handleEngineError); } });
+      $('statusText').textContent = '歌词写好了 · 点「现在就出歌」开始生成成曲（约 10–40 秒），也可以先做 MV';
     } else {
       toast('歌词写好了 🎶');
     }
@@ -590,8 +660,7 @@
       }
       if (!url) throw new Error('还没拿到音频，请稍后再试');
       const au = $('audio');
-      if (url.startsWith(API_BASE + '/api/audio')) au.crossOrigin = 'anonymous';
-      else au.removeAttribute('crossorigin');
+      setMvCrossOrigin(au, url);
       au.src = url;
       $('player').classList.add('show');
       song.audioUrl = url;
@@ -701,6 +770,7 @@
     $('storyboard').innerHTML = '<div class="empty">歌词已更新，点「生成 MV 分镜脚本」🎬</div>';
     if (!silent) saveDraft();
     if (s.audioUrl) {
+      setMvCrossOrigin($('audio'), s.audioUrl);
       $('audio').src = s.audioUrl;
       $('player').classList.add('show');
     } else {
@@ -745,6 +815,45 @@
 
   /* ================= 歌词 MV 工坊 ================= */
   const MV_SEC = { short: 60, normal: 150, long: 210 };
+  // MV 动效模板：只改配色/光晕/字效参数，绘制逻辑共用一套
+  const MV_THEMES = {
+    '星夜霓虹': {
+      bg: ['#0b0d17', '#191d3a'], glow1: ['rgba(139,92,246,.38)', 'rgba(139,92,246,0)'],
+      glow2: ['rgba(236,72,153,.22)', 'rgba(236,72,153,0)'],
+      title: 'rgba(196,181,253,.55)', section: 'rgba(34,211,238,.75)',
+      hit: '#fff', hitShadow: 'rgba(236,72,153,.55)', dim: 'rgba(226,232,255,.32)',
+      bar: ['#8b5cf6', '#ec4899'], drift: 1, bob: 0
+    },
+    '暖阳胶片': {
+      bg: ['#1c120c', '#3b2416'], glow1: ['rgba(251,146,60,.32)', 'rgba(251,146,60,0)'],
+      glow2: ['rgba(250,204,21,.18)', 'rgba(250,204,21,0)'],
+      title: 'rgba(253,230,138,.65)', section: 'rgba(251,191,36,.78)',
+      hit: '#fffbeb', hitShadow: 'rgba(249,115,22,.55)', dim: 'rgba(254,243,199,.30)',
+      bar: ['#f59e0b', '#f97316'], drift: 0.6, bob: 2
+    },
+    '深海静谧': {
+      bg: ['#061422', '#0c2d3c'], glow1: ['rgba(34,211,238,.28)', 'rgba(34,211,238,0)'],
+      glow2: ['rgba(59,130,246,.20)', 'rgba(59,130,246,0)'],
+      title: 'rgba(165,243,252,.60)', section: 'rgba(125,211,252,.75)',
+      hit: '#f0fdff', hitShadow: 'rgba(34,211,238,.55)', dim: 'rgba(207,250,254,.30)',
+      bar: ['#06b6d4', '#3b82f6'], drift: 0.8, bob: 4
+    },
+    '国风墨韵': {
+      bg: ['#120f0d', '#26201a'], glow1: ['rgba(209,163,102,.24)', 'rgba(209,163,102,0)'],
+      glow2: ['rgba(185,68,62,.18)', 'rgba(185,68,62,0)'],
+      title: 'rgba(231,205,168,.65)', section: 'rgba(220,180,120,.78)',
+      hit: '#fff7e8', hitShadow: 'rgba(185,68,62,.50)', dim: 'rgba(231,220,200,.30)',
+      bar: ['#b48a55', '#b9443e'], drift: 0.4, bob: 0
+    },
+    '极简黑白': {
+      bg: ['#09090b', '#18181b'], glow1: ['rgba(255,255,255,.10)', 'rgba(255,255,255,0)'],
+      glow2: ['rgba(255,255,255,.06)', 'rgba(255,255,255,0)'],
+      title: 'rgba(255,255,255,.55)', section: 'rgba(255,255,255,.45)',
+      hit: '#ffffff', hitShadow: 'rgba(255,255,255,.35)', dim: 'rgba(255,255,255,.22)',
+      bar: ['#a1a1aa', '#f4f4f5'], drift: 0.2, bob: 0
+    }
+  };
+
   const mv = { lines: [], timeline: [], story: [], duration: 150, playing: false, simStart: 0, raf: 0 };
 
   function parseLyrics(text) {
@@ -759,18 +868,100 @@
     return out;
   }
 
+  function lyricWeight(text) {
+    // 中文一个字约 0.4 秒，标点 0.2 秒，英文单词按 0.3 秒/字
+    let w = 0;
+    for (const ch of text) {
+      if (ch >= '\u4e00' && ch <= '\u9fff') w += 0.42;       // 中文
+      else if (ch === '，' || ch === '。' || ch === '！' || ch === '？' || ch === '；' || ch === '：') w += 0.22; // 中文标点
+      else if (ch === ',' || ch === '.' || ch === '!' || ch === '?' || ch === '-') w += 0.18;               // 英文标点
+      else if (ch === ' ' || ch === '\t') w += 0.05;         // 空格
+      else w += 0.28;                                        // 英文/数字/符号
+    }
+    return Math.max(2, w);
+  }
   function buildTimeline(lines, total) {
     if (!lines.length) return [];
     const lead = Math.min(6, total * 0.06), tail = Math.min(5, total * 0.05);
     const usable = Math.max(5, total - lead - tail);
-    const weights = lines.map(l => Math.max(4, Array.from(l.text.replace(/\s/g, '')).length));
+    // 段间留 0.18 秒呼吸间隙，句末标点再补一点停顿，唱起来不挤
+    const gap = lines.length > 1 ? Math.min(0.18, usable / (lines.length * 8)) : 0;
+    const weights = lines.map((l, i) => {
+      const w = lyricWeight(l.text);
+      const last = i === lines.length - 1 ? '' : String(l.text || '').trim().slice(-1);
+      return w + (/[，、；：,;:]$/.test(last) ? 0.35 : /[。！？.!?]$/.test(last) ? 0.75 : 0);
+    });
     const sum = weights.reduce((a, b) => a + b, 0);
+    const speech = Math.max(1, usable - gap * (lines.length - 1));
     let t = lead;
     return lines.map((l, i) => {
-      const d = usable * weights[i] / sum;
+      const d = speech * weights[i] / sum;
       const seg = Object.assign({}, l, { start: t, end: t + d });
-      t += d; return seg;
+      t += d + gap; return seg;
     });
+  }
+
+  // 从 SRT / LRC 文本解析时间轴，支持手动粘贴导入或与自动推算对比
+  function parseTimestamp(s) {
+    const m = String(s || '').trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
+    if (m) return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4].padEnd(3, '0')) / 1000;
+    const n = String(s || '').trim().match(/^(\d+):(\d{2})(?:[.,](\d{1,3}))?$/);
+    if (n) return Number(n[1]) * 60 + Number(n[2]) + Number((n[3] || '0').padEnd(3, '0')) / 1000;
+    return null;
+  }
+  function parseSubtitleTimeline(text, total) {
+    const raw = String(text || '').replace(/\r/g, '').trim();
+    if (!raw) return [];
+    const out = [];
+    if (raw.includes('-->')) {
+      for (const block of raw.split(/\n\s*\n/)) {
+        const ls = block.split('\n').map(x => x.trim()).filter(Boolean);
+        const ti = ls.findIndex(l => l.includes('-->'));
+        if (ti < 0) continue;
+        const [a, b] = ls[ti].split('-->').map(x => parseTimestamp((x || '').trim().split(/\s+/)[0]));
+        const body = ls.slice(ti + 1).join(' ').trim();
+        if (a != null && b != null && b > a && body) out.push({ text: body, start: a, end: b });
+      }
+    } else {
+      for (const line of raw.split('\n')) {
+        const m = line.trim().match(/^\[(\d+:\d{2}(?:[.,]\d{1,3})?)\](.*)$/);
+        if (!m) continue;
+        const a = parseTimestamp(m[1]);
+        if (a != null) out.push({ text: m[2].trim(), start: a, end: null });
+      }
+      for (let i = 0; i < out.length; i++) {
+        out[i].end = i + 1 < out.length ? out[i + 1].start : Math.max(out[i].start + 1, total);
+      }
+      out.filter(s => s.text && s.end > s.start);
+    }
+    return out.filter(s => s.end > s.start);
+  }
+  function applySubtitleTimeline(parsed, total) {
+    if (!parsed || !parsed.length || !mv.timeline.length) return 0;
+    const src = mv.timeline;
+    // 行文本顺序匹配：歌词行含字幕文本或字幕含歌词行，其次按顺序对应
+    const ov = [];
+    let used = 0;
+    src.forEach((seg, i) => {
+      const key = String(seg.text || '').replace(/[\s，。！？、,.!?]/g, '').slice(0, 6);
+      let hit = -1;
+      if (key) hit = parsed.findIndex((p, j) => !ov[j] && p.text && p.text.replace(/[\s，。！？、,.!?]/g, '').includes(key));
+      if (hit < 0 && i < parsed.length && !ov[i]) hit = i;
+      if (hit >= 0) {
+        const p = parsed[hit];
+        ov[i] = {
+          start: Math.max(0, Math.min(total - 0.2, p.start)),
+          end: Math.max(p.start + 0.2, Math.min(total, p.end))
+        };
+        used++;
+      }
+    });
+    if (!used) return 0;
+    if (state.current) { state.current.tlOverride = ov; saveSongs(); }
+    mvRefreshTimeline();
+    if (mv.story.length) mv.story.forEach((s, i) => { if (mv.timeline[i]) { s.start = mv.timeline[i].start; s.end = mv.timeline[i].end; } });
+    renderTlEditor(); drawMv(0);
+    return used;
   }
 
   function mvHasAudioSrc() {
@@ -808,6 +999,7 @@
         <span class="tlunit">→</span>
         <input type="number" step="0.1" min="0" max="${mv.duration}" value="${s.end.toFixed(1)}" data-tl="end" data-i="${i}" aria-label="结束秒">
         <span class="tlunit">秒</span>
+        <button class="tlbtn" type="button" data-tap="${i}" title="播放到这句开头时点一下，自动记为起始秒">打点</button>
       </div>`).join('');
   }
   function applyTlEditor() {
@@ -863,12 +1055,17 @@
 
   // 背景与字符宽度缓存：30fps 录制时避免每帧重建渐变和 measureText
   let mvPaintCache = null, mvWidthCache = new Map();
+  function mvTheme() {
+    const sel = $('mvTheme');
+    return MV_THEMES[(sel && sel.value) || '星夜霓虹'] || MV_THEMES['星夜霓虹'];
+  }
   function mvPaint(W, H) {
-    if (mvPaintCache && mvPaintCache.W === W && mvPaintCache.H === H) return mvPaintCache;
+    const th = mvTheme();
+    if (mvPaintCache && mvPaintCache.W === W && mvPaintCache.H === H && mvPaintCache.theme === th) return mvPaintCache;
     const bg = document.createElement('canvas'); bg.width = W; bg.height = H;
     const bc = bg.getContext('2d');
     const g = bc.createLinearGradient(0, 0, W, H);
-    g.addColorStop(0, '#0b0d17'); g.addColorStop(1, '#191d3a');
+    g.addColorStop(0, th.bg[0]); g.addColorStop(1, th.bg[1]);
     bc.fillStyle = g; bc.fillRect(0, 0, W, H);
     const glow = (r, c0, c1) => {
       const s = document.createElement('canvas'); s.width = s.height = r * 2;
@@ -879,9 +1076,9 @@
       return s;
     };
     mvPaintCache = {
-      W, H, bg,
-      glow1: glow(Math.round(Math.min(W, H) * 0.5), 'rgba(139,92,246,.38)', 'rgba(139,92,246,0)'),
-      glow2: glow(Math.round(Math.min(W, H) * 0.4), 'rgba(236,72,153,.22)', 'rgba(236,72,153,0)')
+      W, H, bg, theme: th,
+      glow1: glow(Math.round(Math.min(W, H) * 0.5), th.glow1[0], th.glow1[1]),
+      glow2: glow(Math.round(Math.min(W, H) * 0.4), th.glow2[0], th.glow2[1])
     };
     mvWidthCache.clear();
     return mvPaintCache;
@@ -909,19 +1106,20 @@
     const c = $('mvCanvas'); if (!c) return;
     const ctx = c.getContext('2d'); const W = c.width, H = c.height;
     const V = H > W; // 9:16 竖屏
-    const P = mvPaint(W, H);
+    const P = mvPaint(W, H), th = P.theme;
     ctx.clearRect(0, 0, W, H);
     ctx.drawImage(P.bg, 0, 0);
-    const ox = W / 2 + Math.sin(t * 0.33) * (V ? 110 : 280), oy = H * 0.42 + Math.cos(t * 0.27) * 90;
+    const ox = W / 2 + Math.sin(t * 0.33) * (V ? 110 : 280) * th.drift,
+          oy = H * 0.42 + Math.cos(t * 0.27) * 90 * th.drift + Math.sin(t * 0.7) * th.bob;
     ctx.drawImage(P.glow1, ox - P.glow1.width / 2, oy - P.glow1.height / 2);
-    const ox2 = W * 0.78 - Math.sin(t * 0.21) * (V ? 80 : 200), oy2 = H * 0.66;
+    const ox2 = W * 0.78 - Math.sin(t * 0.21) * (V ? 80 : 200) * th.drift, oy2 = H * 0.66;
     ctx.drawImage(P.glow2, ox2 - P.glow2.width / 2, oy2 - P.glow2.height / 2);
 
     const pad = V ? 44 : 42;
     const title = $('songTitle').value || '未命名';
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.font = `600 ${V ? 28 : 26}px "PingFang SC","Microsoft YaHei",sans-serif`;
-    ctx.fillStyle = 'rgba(196,181,253,.55)';
+    ctx.fillStyle = th.title;
     ctx.fillText('♪ ' + title, W / 2, V ? 72 : 56);
 
     const tl = mv.timeline;
@@ -937,7 +1135,7 @@
 
     ctx.textAlign = 'left';
     ctx.font = `600 ${V ? 24 : 22}px "PingFang SC","Microsoft YaHei",sans-serif`;
-    ctx.fillStyle = 'rgba(34,211,238,.75)';
+    ctx.fillStyle = th.section;
     ctx.fillText(seg.section || '', pad, V ? 120 : 44);
 
     const chars = Array.from(seg.text);
@@ -969,8 +1167,8 @@
       const y = startY + li * lineH;
       ln.chars.forEach((ch, i) => {
         const hit = ci < active;
-        if (hit) { ctx.shadowColor = 'rgba(236,72,153,.55)'; ctx.shadowBlur = 18; ctx.fillStyle = '#fff'; }
-        else { ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(226,232,255,.32)'; }
+        if (hit) { ctx.shadowColor = th.hitShadow; ctx.shadowBlur = 18; ctx.fillStyle = th.hit; }
+        else { ctx.shadowBlur = 0; ctx.fillStyle = th.dim; }
         ctx.fillText(ch, x, y);
         x += ln.widths[i]; ci++;
       });
@@ -989,7 +1187,7 @@
     ctx.fillStyle = 'rgba(255,255,255,.10)'; ctx.fillRect(bx, by, bw, 4);
     const prog = Math.min(1, Math.max(0, t / mvDuration()));
     const pg = ctx.createLinearGradient(bx, 0, bx + bw, 0);
-    pg.addColorStop(0, '#8b5cf6'); pg.addColorStop(1, '#ec4899');
+    pg.addColorStop(0, th.bar[0]); pg.addColorStop(1, th.bar[1]);
     ctx.fillStyle = pg; ctx.fillRect(bx, by, bw * prog, 4);
   }
 
@@ -1081,20 +1279,53 @@
     });
   }
 
-  async function recordMv() {
-    if (!window.MediaRecorder) return toast('当前浏览器不支持录制，请改用下载字幕 + 剪映');
-    mvRefreshTimeline();
-    if (!mv.lines.length) return toast('先写好歌词再录制 🎬');
-    const canvas = $('mvCanvas'), a = $('mvAudio');
+  // 把成曲音频解成 AudioBuffer，供 CCapture WebCodecs 直接混流进 MP4（绕过 MediaRecorder 的跨域限制）
+  async function mvAudioBuffer(timeoutSec) {
+    const a = $('mvAudio');
+    if (!mvHasAudioSrc() || !a.crossOrigin) return null;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      const ctx = new AC();
+      try {
+        const res = await fetch(a.currentSrc || a.src, { signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined });
+        if (!res.ok) return null;
+        const buf = await ctx.decodeAudioData(await res.arrayBuffer());
+        // 截取到视频实际长度，避免整首歌被编进短片
+        const maxLen = Math.min(buf.length, Math.ceil(timeoutSec * buf.sampleRate));
+        if (maxLen >= buf.length) return buf;
+        const trimmed = ctx.createBuffer(buf.numberOfChannels, maxLen, buf.sampleRate);
+        for (let c = 0; c < buf.numberOfChannels; c++) {
+          trimmed.getChannelData(c).set(buf.getChannelData(c).subarray(0, maxLen));
+        }
+        return trimmed;
+      } finally { await ctx.close().catch(() => {}); }
+    } catch { return null; }
+  }
+
+  function mvDownloadBlob(blob, ext, hasAudio) {
+    const name = ($('songTitle').value || 'song').replace(/[\\/:*?"<>|]/g, '_') + '_MV.' + ext;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = name;
+    document.body.appendChild(link);
+    link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 8000);
+    toast(hasAudio ? 'MV 录制完成 🎬（含音轨）' : 'MV 录制完成 🎬（无声，可在剪映配乐）');
+  }
+
+  // 老浏览器降级：MediaRecorder 实时录 WebM
+  async function recordMvLegacy(canvas, total) {
+    const a = $('mvAudio');
     let stream;
-    try { stream = canvas.captureStream(30); } catch (e) { return toast('浏览器不支持画面录制，请改用下载字幕 + 剪映'); }
+    try { stream = canvas.captureStream(30); } catch { return toast('浏览器不支持画面录制，请改用下载字幕 + 剪映'); }
     let hasAudio = false;
     try {
       if (mvHasAudioSrc() && a.captureStream) {
         const tr = a.captureStream().getAudioTracks()[0];
         if (tr) { stream.addTrack(tr); hasAudio = true; }
       }
-    } catch (e) { /* 跨域音频无法捕获 */ }
+    } catch { /* 跨域音频无法捕获 */ }
     const types = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
     const mimeType = types.find(t => MediaRecorder.isTypeSupported(t));
     if (!mimeType) return toast('浏览器不支持视频导出，请改用下载字幕 + 剪映');
@@ -1106,25 +1337,71 @@
       stream.getTracks().forEach(t => t.stop());
       mvStopLoop();
       if (!a.paused) a.pause();
-      $('mvRec').disabled = false; $('mvRec').textContent = '⏺ 录制导出 WebM';
-      $('mvRecCancel').hidden = true; $('mvRecProgress').hidden = true;
-      if (mv.recCancelled) return toast('已停止录制（前面的片段已保存）');
-      const blob = new Blob(chunks, { type: 'video/webm' });
-      const link = document.createElement('a');
-      link.href = URL.createObjectURL(blob);
-      link.download = ($('songTitle').value || 'song') + '_MV.webm';
-      link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 8000);
-      toast(hasAudio ? 'MV 录制完成 🎬（含音轨）' : 'MV 录制完成 🎬（无声，可在剪映配乐）');
+      if (!mv.recCancelled) mvDownloadBlob(new Blob(chunks, { type: 'video/webm' }), 'webm', hasAudio);
+      else toast('已停止录制（前面的片段已保存）');
     };
+    rec.start();
+    await playThrough((p, cur, tot) => mvRecProgress(cur, tot, p));
+    if (rec.state !== 'inactive') rec.stop();
+  }
+
+  function mvRecProgress(cur, total, p) {
+    $('mvRecText').textContent = `录制中… ${cur.toFixed(1)} / ${total.toFixed(1)} 秒（${Math.round(p * 100)}%）`;
+    $('mvRecBar').style.width = Math.round(p * 100) + '%';
+  }
+
+  // CCapture 方案：按固定帧率逐帧离线渲染，直出 MP4（含音轨），不依赖实时播放
+  async function recordMvCcapture(canvas, total) {
+    const CC = window.CCapture;
+    const fps = 30;
+    const frameLimit = Math.max(1, Math.ceil(total * fps));
+    const audioBuf = await mvAudioBuffer(total);
+    const capturer = new CC.FrameWrap({
+      format: 'mp4', framerate: fps, frameLimit, quality: 90,
+      name: ($('songTitle').value || 'song').replace(/[\\/:*?"<>|]/g, '_') + '_MV',
+      audio: audioBuf
+    });
+    mv.recCancelled = false;
+    capturer.on('frame', n => mvRecProgress(n / fps, total, n / frameLimit));
+    capturer.on('error', e => { console.error(e); mv.recCancelled = true; toast('编码出错：' + String(e.message || e)); });
+    await capturer.start();
+    try {
+      for (let i = 0; i < frameLimit && capturer.capturing && !mv.recCancelled; i++) {
+        if (i % 4 === 0) await new Promise(r => setTimeout(r, 0)); // 让 UI 刷新进度
+        drawMv(i / fps);
+        await capturer.capture(canvas);
+      }
+    } finally {
+      await capturer.stop();
+    }
+    const blob = await capturer.save(() => {}); // 自己接管下载，避免重名文件
+    await capturer.dispose();
+    if (mv.recCancelled) return toast('已停止录制（已生成前面的片段）');
+    if (blob && blob.size) mvDownloadBlob(blob, 'mp4', !!audioBuf);
+    else toast('编码结果为空，请改用下载字幕 + 剪映');
+  }
+
+  async function recordMv() {
+    mvRefreshTimeline();
+    if (!mv.lines.length) return toast('先写好歌词再录制 🎬');
+    const canvas = $('mvCanvas');
+    const CC = window.CCapture;
+    const useCC = !!(CC && CC.FrameWrap && typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined');
     $('mvRec').disabled = true; $('mvRec').textContent = '录制中…';
     $('mvRecCancel').hidden = false; $('mvRecProgress').hidden = false;
-    $('mvRecText').textContent = '录制中… 0.0 / 0.0 秒'; $('mvRecBar').style.width = '0%';
-    rec.start();
-    await playThrough((p, cur, total) => {
-      $('mvRecText').textContent = `录制中… ${cur.toFixed(1)} / ${total.toFixed(1)} 秒（${Math.round(p * 100)}%）`;
-      $('mvRecBar').style.width = Math.round(p * 100) + '%';
-    });
-    if (rec.state !== 'inactive') rec.stop();
+    mvRecProgress(0, mv.duration, 0);
+    try {
+      if (useCC) await recordMvCcapture(canvas, mv.duration);
+      else await recordMvLegacy(canvas, mv.duration);
+    } catch (e) {
+      console.error(e);
+      toast('录制失败：' + String(e.message || e) + '，可改用下载字幕 + 剪映');
+    } finally {
+      mvStopLoop();
+      if ($('mvAudio') && !$('mvAudio').paused) $('mvAudio').pause();
+      $('mvRec').disabled = false; $('mvRec').textContent = useCC ? '⏺ 导出 MP4' : '⏺ 录制导出 WebM';
+      $('mvRecCancel').hidden = true; $('mvRecProgress').hidden = true;
+    }
   }
 
   function downloadSrt() {
@@ -1166,17 +1443,43 @@
     ctx.fillText('《' + title.slice(0, 14) + '》', 540, 260);
     ctx.fillStyle = 'rgba(226,232,255,.92)'; ctx.font = '600 52px "PingFang SC","Microsoft YaHei",sans-serif';
     lines.forEach((ln, i) => ctx.fillText(ln.slice(0, 20), 540, 480 + i * 120));
-    ctx.fillStyle = 'rgba(34,211,238,.65)'; ctx.font = '500 28px "PingFang SC","Microsoft YaHei",sans-serif';
-    ctx.fillText((state.current?.styles || []).join(' / ') || '华语流行', 540, 1050);
-    ctx.fillStyle = 'rgba(226,232,255,.45)'; ctx.font = '500 26px "PingFang SC","Microsoft YaHei",sans-serif';
-    ctx.fillText('mc.1211.cc.cd · 免费 AI 写歌 / 歌词 MV', 540, 1230);
-    c.toBlob(blob => {
-      if (!blob) return toast('分享图生成失败');
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob); a.download = title.replace(/[\\/:*?"<>|]/g, '') + '_分享图.png'; a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 8000);
-      toast('分享图已下载，可直接发朋友圈 / 小红书 🖼');
-    }, 'image/png');
+
+    // 如果有成曲音频，把波形画进分享图（异步，不阻塞下载）
+    const audioUrl = state.current && state.current.audioUrl;
+    if (audioUrl) {
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      fetch(audioUrl).then(r => r.arrayBuffer()).then(buf => ac.decodeAudioData(buf).then(aud => {
+        const ch = aud.getChannelData(0);
+        const ww = 800, wx = (1080 - ww) / 2, wy = 880, wh = 60;
+        const step = Math.max(1, Math.floor(ch.length / ww));
+        ctx.strokeStyle = 'rgba(236,72,153,.85)'; ctx.lineWidth = 2; ctx.beginPath();
+        for (let x = 0; x < ww; x++) {
+          let min = 1, max = -1;
+          for (let i = 0; i < step; i++) { const v = ch[x * step + i] || 0; if (v < min) min = v; if (v > max) max = v; }
+          const y = wy + (1 - (max + 1) / 2) * wh, y2 = wy + (1 - (min + 1) / 2) * wh;
+          ctx.moveTo(wx + x, y); ctx.lineTo(wx + x, y2);
+        }
+        ctx.stroke();
+        // 重新输出（波形已画好）
+        outputShareBlob();
+      })).catch(() => outputShareBlob());
+    } else {
+      outputShareBlob();
+    }
+
+    function outputShareBlob() {
+      ctx.fillStyle = 'rgba(34,211,238,.65)'; ctx.font = '500 28px "PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillText((state.current?.styles || []).join(' / ') || '华语流行', 540, 1050);
+      ctx.fillStyle = 'rgba(226,232,255,.45)'; ctx.font = '500 26px "PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillText('mc.1211.cc.cd · 免费 AI 写歌 / 歌词 MV', 540, 1230);
+      c.toBlob(blob => {
+        if (!blob) return toast('分享图生成失败');
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob); a.download = title.replace(/[\\/:*?"<>|]/g, '') + '_分享图.png'; a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 8000);
+        toast('分享图已下载，可直接发朋友圈 / 小红书 🖼');
+      }, 'image/png');
+    }
   }
   function shareCopyText() {
     const title = $('songTitle').value || state.current?.title || '未命名';
@@ -1239,6 +1542,8 @@
     renderTlEditor();
     const ratio = $('mvRatio');
     if (ratio) ratio.addEventListener('change', () => { applyMvRatio(); saveDraft(); });
+    const theme = $('mvTheme');
+    if (theme) theme.addEventListener('change', () => { mvPaintCache = null; drawMv(0); saveDraft(); });
     const a = $('mvAudio');
     a.addEventListener('play', () => { mvRefreshTimeline(); mvEnsureLoop(); });
     a.addEventListener('pause', () => { mvStopLoop(); });
@@ -1248,8 +1553,7 @@
     $('mvUseSong').addEventListener('click', () => {
       const url = state.current && state.current.audioUrl;
       if (!url) return toast('还没有成曲音频：写好词自动出歌后这里就能用，也可以选本机音频');
-      if (url.startsWith(API_BASE + '/api/audio')) a.crossOrigin = 'anonymous';
-      else a.removeAttribute('crossorigin');
+      setMvCrossOrigin(a, url);
       a.src = url; a.load(); mvRefreshTimeline();
       toast('已载入成曲音频，点「播放预览」🎧');
     });
@@ -1276,15 +1580,34 @@
     $('mvCopyStory').addEventListener('click', copyStory);
     $('tlApply').addEventListener('click', applyTlEditor);
     $('tlReset').addEventListener('click', resetTlEditor);
+    $('tlEditor').addEventListener('click', e => {
+      const btn = e.target.closest('button[data-tap]'); if (!btn) return;
+      const i = Number(btn.dataset.tap);
+      const cur = mv.hasAudioSrc ? a.currentTime : Math.max(0, (performance.now() - mv.simStart) / 1000);
+      const st = $('tlEditor').querySelector(`input[data-tl="start"][data-i="${i}"]`);
+      const en = $('tlEditor').querySelector(`input[data-tl="end"][data-i="${i}"]`);
+      if (st) st.value = cur.toFixed(1);
+      if (en && Number(en.value) <= cur) en.value = Math.min(mv.duration, cur + 2).toFixed(1);
+      toast(`第 ${i + 1} 句起始已记为 ${cur.toFixed(1)} 秒，点「应用时间轴」生效`);
+    });
+    $('tlImport').addEventListener('click', () => {
+      const txt = $('tlText').value;
+      const parsed = parseSubtitleTimeline(txt, mv.duration);
+      if (!parsed.length) return toast('没识别到时间轴：请粘贴 SRT 或 [mm:ss.xx] 开头的 LRC 歌词');
+      const n = applySubtitleTimeline(parsed, mv.duration);
+      toast(`已按字幕对齐 ${n} 句`);
+    });
     $('storyboard').addEventListener('click', e => {
       const el = e.target.closest('[data-copy]'); if (!el) return;
       const s = mv.story[Number(el.dataset.copy)];
       if (s) copy(s.prompt, '即梦AI提示词已复制');
     });
 
-    // 浏览器不支持录制时，不摆一个点不动的按钮，直接给出替代路径
-    const canRec = !!(window.MediaRecorder && HTMLCanvasElement.prototype.captureStream &&
+    // 优先 WebCodecs 直出 MP4，老浏览器降级 MediaRecorder WebM
+    const canCC = !!(window.CCapture && window.CCapture.FrameWrap && typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined');
+    const canRec = canCC || !!(window.MediaRecorder && HTMLCanvasElement.prototype.captureStream &&
       ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].some(t => MediaRecorder.isTypeSupported(t)));
+    if (canCC) $('mvRec').textContent = '⏺ 导出 MP4';
     if (!canRec) {
       $('mvRec').hidden = true;
       $('mvRecNote').hidden = false;

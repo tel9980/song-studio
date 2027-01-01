@@ -2,7 +2,7 @@
    版本号取自注册时的 sw.js?v=__BUILD__，发布脚本自动替换，无需手改这里 */
 const BUILD = new URL(self.location.href).searchParams.get('v') || 'dev';
 const CACHE = 'song-studio-' + BUILD;
-const ASSETS = ['./', './index.html?v=' + BUILD, './app.js?v=' + BUILD, './og.png'];
+const ASSETS = ['./', './index.html?v=' + BUILD, './app.js?v=' + BUILD, './vendor/ccapture.umd.min.js', './og.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(
