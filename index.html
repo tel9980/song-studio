@@ -213,7 +213,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
       </details>
 
       <button class="btn btn-main" id="genBtn" style="margin-top:18px">✨ 生成歌词与歌曲方案</button>
-      <div class="hint" style="text-align:center;margin-top:9px">AI 写词免费；想听带人声的成曲，需要配一次密钥（见页面底部），不配也能做完 MV</div>
+      <div class="hint" id="genHint" style="text-align:center;margin-top:9px">AI 写词免费；写好词后如果出歌引擎已就绪，会直接唱出来（不配引擎也能做完 MV）</div>
     </div>
 
     <!-- 右：结果 -->
@@ -314,7 +314,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     <div class="step"><div class="n">STEP 01</div><h4>写一句话</h4><p>把心情、场景或故事写下来，不需要任何乐理知识。</p></div>
     <div class="step"><div class="n">STEP 02</div><h4>AI 写词</h4><p>AI 按曲风和情绪写完整首歌词，不满意可以点「换一版词」，也可以直接改。</p></div>
     <div class="step"><div class="n">STEP 03</div><h4>做歌词 MV（免费）</h4><p>逐字点亮预览 + 分镜脚本 + 字幕；画面去即梦AI生成，成片用剪映免费合成。</p></div>
-    <div class="step"><div class="n">STEP 04</div><h4>想听成曲？</h4><p>在页面底部配一次密钥，生成时就会自动出带人声的整首歌。</p></div>
+    <div class="step"><div class="n">STEP 04</div><h4>想听成曲？</h4><p>已接入免费 ACE-Step 引擎时，写好词就自动出带人声的整首歌。</p></div>
   </div>
 
   <details>
@@ -331,7 +331,11 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
 ② Gemini Lyria：LYRIA_API_KEY（可选 LYRIA_MODEL）
    注意免费层 Lyria 配额通常为 0，需付费方案
 
-③ 本机免费 GPU（离线）
+③ 免费 Hugging Face 引擎（已接好，零费用）
+   在 Worker Secrets 加 HF_TOKEN（fine-grained，仅勾 Inference）即可；
+   Worker 会用公共 ACE-Step Space 出带人声的整首歌，约 10–40 秒
+
+④ 本机免费 GPU（离线）
    ACE-Step-1.5：https://github.com/ACE-Music/ACE-Step-1.5
    YuE2：https://github.com/multimodal-art-projection/YuE
    启动本地服务后设置 window.SONG_STUDIO_CONFIG.apiBase = "http://localhost:..."</pre>
@@ -343,10 +347,10 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     </p>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.4（AI 写词 + 音频 Worker + 歌词 MV）</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.5（AI 写词 + 免费出歌 + 歌词 MV）</footer>
 </div>
 <div class="toast" id="toast"></div>
 
-<script src="app.js"></script>
+<script src="app.js?v=1.5"></script>
 </body>
 </html>

@@ -1,5 +1,5 @@
 /* 一语成歌 · 离线缓存（只缓存本页面壳，联网优先，断网回退） */
-const CACHE = 'song-studio-v1.4';
+const CACHE = 'song-studio-v1.5';
 const ASSETS = ['./', './index.html', './app.js', './og.png'];
 
 self.addEventListener('install', e => {

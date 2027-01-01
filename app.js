@@ -69,6 +69,15 @@
     $('statusBox').classList.add('ready');
     $('statusText').textContent = 'AI 写词和音频引擎都就绪了 · 写好词就能直接出歌';
   }
+  function setFreeReady() {
+    state.engineReady = true;
+    $('modeBadge').textContent = '免费出歌已就绪 · 写好词就能唱';
+    $('modeBadge').classList.add('ok');
+    $('statusBox').classList.add('ready');
+    $('statusText').textContent = '免费出歌引擎已就绪 · 写好词直接出成曲（通常几十秒）';
+    const gh = $('genHint');
+    if (gh) gh.textContent = 'AI 写词免费；免费出歌已就绪 —— 写好词就会直接唱出来（公共免费 GPU，约几十秒）';
+  }
   function setOffline() {
     $('modeBadge').textContent = '写词用本地模板 · 离线也能用';
     $('modeBadge').classList.remove('ok');
@@ -84,7 +93,9 @@
       clearTimeout(timer);
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const d = await r.json();
-      if (d && (d.suno || d.lyria)) setEngineReady(); else setNeedKey();
+      if (d && (d.suno || d.lyria)) setEngineReady();
+      else if (d && d.ace) setFreeReady();
+      else setNeedKey();
     } catch (e) {
       state.engineReady = false;
       setOffline();
@@ -409,7 +420,7 @@
     cancel.hidden = false;
     const t0 = Date.now();
     const tick = () => {
-      $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（通常 1–2 分钟）`;
+      $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（免费引擎通常 10–40 秒）`;
     };
     tick();
     const tickTimer = setInterval(tick, 1000);
@@ -421,7 +432,10 @@
           style: song.styles, mood: song.mood, voice: song.voice, length: song.length || $('length').value
         })
       });
-      if (!res.ok) throw new Error('引擎返回 ' + res.status);
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.error || ('引擎返回 ' + res.status));
+      }
       const data = await res.json();
       let url = data.audioUrl || data.url;
       if (!url && data.taskId) {
@@ -435,7 +449,10 @@
         }
       }
       if (!url) throw new Error('还没拿到音频，请稍后再试');
-      $('audio').src = url;
+      const au = $('audio');
+      if (url.startsWith(API_BASE + '/api/audio')) au.crossOrigin = 'anonymous';
+      else au.removeAttribute('crossorigin');
+      au.src = url;
       $('player').classList.add('show');
       song.audioUrl = url;
       saveSongs(); syncNextSteps();
@@ -869,6 +886,8 @@
     $('mvUseSong').addEventListener('click', () => {
       const url = state.current && state.current.audioUrl;
       if (!url) return toast('还没有成曲音频：配好密钥出歌后这里就能用，也可以选本机音频');
+      if (url.startsWith(API_BASE + '/api/audio')) a.crossOrigin = 'anonymous';
+      else a.removeAttribute('crossorigin');
       a.src = url; a.load(); mvRefreshTimeline();
       toast('已载入成曲音频，点「播放预览」🎧');
     });

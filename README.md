@@ -2,6 +2,8 @@
 
 一句话生成整首歌：无需乐理、无需装软件，输入灵感即可自动完成歌名、曲风提示词、主歌/副歌/桥段结构与完整歌词；接入生成引擎后，同一按钮直接出带人声的整首音频。
 
+**v1.5（免费出歌版）**：Worker 新增免费引擎 ACE-Step（Hugging Face 公共 Space）——只要在 Worker Secrets 加一个 `HF_TOKEN`（fine-grained，仅勾 Inference），写好词就直接出带人声的整首歌，约 10–40 秒，零费用；首屏徽标显示「免费出歌已就绪」；新增 `GET /api/audio?u=...` 音频代理（带 CORS 与 Range），跨域音频也能被 MV 录制捕获，录出来带上音轨（不再是无声）；出歌错误会透出 Worker 的真实原因。
+
 **v1.4（小白友好版）**：首屏状态按引擎真实情况显示（`GET /api/health` 返回 `suno`/`lyria` 才提示「出歌已就绪」，否则老实写「出歌待配 Key」）；把 Pollinations / Worker / WebM / SRT 这类术语收进「进阶」折叠区；歌词改成可直接编辑的输入框，改完 MV 时间轴自动跟着变；AI 写词失败时打上「本地模板」徽标，并给「↻ 用 AI 重写」的重试入口；生成后给出「试听 / 做 MV / 下载字幕」下一步按钮；出歌过程显示已等秒数并支持取消；作品删除可撤销、支持 JSON 导出/导入、刷新自动载入最近一首；手机不支持录制时隐藏录制按钮、直接引导「下载字幕 + 剪映」；新增同域 `POST /api/lyrics` 写词代理、KV 任务表、og:image 分享封面与 Service Worker 离线缓存。
 
 **v1.3**：内置免费 AI 写词 + 音频 Worker + 歌词 MV 工坊。写词浏览器直连 `https://text.pollinations.ai/openai`（免 Key，失败自动回退本地模板，注意匿名免费档有「每网络每 45 秒 1 次」的限流）。音频 Worker 已部署，填入密钥即可一键出歌。歌词 MV 工坊把歌词做成一页「逐字点亮」预览，并能导出 SRT 字幕、WebM 视频与分镜脚本（含即梦AI 提示词）。
@@ -9,10 +11,10 @@
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。
-- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `SUNO_API_KEY` 或 `LYRIA_API_KEY` 后自动一键出歌。
+- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `HF_TOKEN`（免费 ACE-Step 引擎，已配好）或 `SUNO_API_KEY` / `LYRIA_API_KEY` 后自动一键出歌。
 - **歌词 MV 工坊（纯前端）**：Canvas 16:9 逐字点亮歌词预览（用成曲音频或本机音频驱动，无音频时按歌曲时长自动推演）；`MediaRecorder` 录制导出 WebM；免费 AI 为每句歌词生成分镜 + 即梦AI 提示词（失败时回退本地模板）；下载 SRT 字幕可直接导入剪映 / OpenFilm。
 - **免费做 MV 的组合**：剪映 + 妙音AI / 即梦AI（全程免费），或开源 MIT 的 [OpenFilm](https://github.com/openfilm/openfilm)（本地免费、逐字动画字幕，桌面版或 `npx skills add openfilm/openfilm`）。
-- **关于免费整首音频**：Cloudflare Workers AI 无音乐生成模型；Hugging Face 免费 Space 的匿名 API 受 ZeroGPU 时长/安全校验限制，仅可在网页手动试生成；真正免费稳定出整首歌需本机 GPU（ACE-Step-1.5 / YuE）或付费云端 API。
+- **关于免费整首音频**：Cloudflare Workers AI 无音乐生成模型；Hugging Face 免费 Space 的匿名 API 受 ZeroGPU 时长/安全校验限制，但拿到一个 HF 账号 token（`X-HF-Authorization: Bearer ...`）后即可免费调用 ACE-Step Space 出带人声的整首歌（v1.5 已接好，公共 GPU 偶有排队）；更稳的免费方案仍是本机 GPU（ACE-Step-1.5 / YuE）。
 
 ## 融合的开源方案
 
@@ -50,10 +52,12 @@ Worker 源码在 `worker/index.js`、`worker/wrangler.toml`，Key 只保存在�
 ```bash
 cd worker && npx wrangler deploy
 npx wrangler secret put SUNO_API_KEY   # 或 LYRIA_API_KEY
+npx wrangler secret put HF_TOKEN       # 免费 ACE-Step（HF fine-grained token，仅勾 Inference）
 ```
 
 接口协议：
 
+- `GET /api/audio?u=<hf 文件地址>`：代理 `.hf.space` 音频（转发 Range，回 CORS，供跨域播放与 MV 录制）
 - `POST /api/generate`
   - 请求：`{ title, prompt, lyrics, style, mood, voice, length }`
   - 响应：`{ audioUrl: "https://...mp3" }` 或 `{ taskId: "..." }`
