@@ -25,7 +25,7 @@ async function main() {
     ok('站点已更新到新构建戳 ' + build, ready);
     if (!ready) { process.exit(1); }
   }
-  const h = await fetch(BASE + '/api/health');
+  const h = await fetch(BASE + '/api/health?_=' + Date.now());
   const health = await h.json();
   ok('health 200', h.status === 200 && health.ok === true, JSON.stringify(health));
   ok(' ACE 引擎就绪', health.ace === true && health.kv === true);
@@ -59,7 +59,14 @@ async function main() {
         await new Promise(r => setTimeout(r, 4000));
         const q = await fetch(BASE + '/api/task/' + encodeURIComponent(gj.taskId));
         const qj = await q.json();
-        if (qj.status === 'succeeded') { ok('任务拿到音频', !!qj.audioUrl, qj.audioUrl); done = true; break; }
+        if (qj.status === 'succeeded') {
+          ok('任务拿到音频且走同域代理', !!qj.audioUrl && qj.audioUrl.includes('/api/audio?u='), qj.audioUrl);
+          if (qj.audioUrl && qj.audioUrl.includes('/api/audio?u=')) {
+            const au = await fetch(qj.audioUrl, { headers: { Range: 'bytes=0-1023' } });
+            ok('音频代理可播放（CORS + Range）', au.status === 206 || au.status === 200, 'HTTP ' + au.status + ' ' + au.headers.get('content-type'));
+          }
+          done = true; break;
+        }
         if (qj.status === 'failed') { ok('任务失败原因可读', false, qj.error); done = true; break; }
       }
       if (!done) ok('任务在 4 分钟内完成', false, '超时');

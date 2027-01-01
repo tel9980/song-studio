@@ -83,7 +83,7 @@ function proxyAllowed(env, target) {
   if (!target || target.protocol !== 'https:') return false;
   const h = target.hostname.toLowerCase();
   const suffix = ['hf.space', 'suno.ai', 'sunoapi.org'];
-  if (env.SUNO_API_BASE) {
+  if (env && env.SUNO_API_BASE) {
     try { suffix.push(new URL(env.SUNO_API_BASE).hostname.toLowerCase()); } catch { /* ignore */ }
   }
   return suffix.some(s => h === s || h.endsWith('.' + s));
