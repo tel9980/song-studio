@@ -24,6 +24,7 @@ const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Expose-Headers': 'X-RateLimit-Remaining, X-Cache, X-Request-Id',
   'Content-Type': 'application/json; charset=utf-8'
 };
 let requestId = '';
@@ -346,7 +347,9 @@ function proxyAllowed(env, target) {
   // 不再整体放行 *.hf.space / *.sunoapi.org，避免被当成任意翻墙代理。
   const exact = new Set();
   if (env && env.HF_TOKEN) {
-    try { exact.add(new URL(ACE_SPACE(env)).hostname.toLowerCase()); } catch { /* ignore */ }
+    for (const s of aceSpaces(env)) {
+      try { exact.add(new URL(s).hostname.toLowerCase()); } catch { /* ignore */ }
+    }
   }
   if (env && env.SUNO_API_BASE) {
     try { exact.add(new URL(env.SUNO_API_BASE).hostname.toLowerCase()); } catch { /* ignore */ }
@@ -364,7 +367,15 @@ function toProxyUrl(env, raw, origin) {
 }
 
 /* ---------- 免费 ACE-Step（Hugging Face Space，异步任务）---------- */
-const ACE_SPACE = (env) => (env.ACE_SPACE || 'https://dlayy-ace-step-15-demo.hf.space').replace(/\/+$/, '');
+const ACE_SPACE_DEFAULT = 'https://dlayy-ace-step-15-demo.hf.space';
+/** ACE_SPACE 支持逗号分隔的候选 Space 池，按顺序尝试；留空用默认 Space */
+function aceSpaces(env) {
+  const raw = (env && env.ACE_SPACE) || ACE_SPACE_DEFAULT;
+  const list = String(raw).split(/[,，\s]+/).map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
+  const uniq = [...new Set(list)];
+  return uniq.length ? uniq : [ACE_SPACE_DEFAULT];
+}
+const ACE_SPACE = (env) => aceSpaces(env)[0];
 const STYLE_EN = {
   '华语流行': 'chinese pop', '民谣': 'folk', 'R&B': 'r&b', '说唱': 'hip hop', '电子舞曲': 'electronic dance',
   '摇滚': 'rock', '古风': 'guofeng chinese traditional', '爵士': 'jazz', 'Lo-fi': 'lo-fi',
@@ -403,33 +414,37 @@ function cleanLyricsForAce(lyrics) {
     return s;
   }).filter(Boolean).join('\n').trim();
 }
-async function aceSubmit(env, body, { tries = 2 } = {}) {
-  const space = ACE_SPACE(env);
+async function aceSubmit(env, body, opts) {
+  const tries = (opts && opts.tries) || 2;
   const instrumental = /纯音乐|无人声|instrumental/.test(String(body.voice || ''));
   const lyrics = instrumental ? '' : cleanLyricsForAce(body.lyrics);
   const lang = !lyrics ? 'unknown' : /[\u4e00-\u9fff]/.test(lyrics) ? 'zh' : 'en';
   const data = [aceCaption(body), lyrics, instrumental, aceDuration(body.length), 0, '', '', lang, false, 8, -1];
   const auth = { 'X-HF-Authorization': 'Bearer ' + env.HF_TOKEN };
-  const callBase = space + '/gradio_api/call/generate';
 
   let lastErr = '';
-  for (let i = 0; i < tries; i++) {
-    try {
-      const r = await fetch(callBase, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...auth },
-        body: JSON.stringify({ data })
-      });
-      const text = await r.text().catch(() => '');
-      if (!r.ok) { lastErr = `ACE 提交失败 HTTP ${r.status}: ${text.slice(0, 200)}`; if (i < tries - 1) { await sleep(1000 * (i + 1)); continue; } throw new Error(lastErr); }
-      let eventId = '';
-      try { eventId = JSON.parse(text).event_id || ''; } catch { /* 下面报错 */ }
-      if (!eventId) { lastErr = 'ACE 未返回 event_id: ' + text.slice(0, 200); if (i < tries - 1) { await sleep(1000 * (i + 1)); continue; } throw new Error(lastErr); }
-      return { eventId, space, callBase, auth };
-    } catch (e) {
-      lastErr = String(e && e.message || e);
-      if (i < tries - 1) await sleep(1000 * (i + 1));
+  const spaces = aceSpaces(env);
+  for (const space of spaces) {
+    const callBase = space + '/gradio_api/call/generate';
+    for (let i = 0; i < tries; i++) {
+      try {
+        const r = await fetch(callBase, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...auth },
+          body: JSON.stringify({ data })
+        });
+        const text = await r.text().catch(() => '');
+        if (!r.ok) { lastErr = `ACE 提交失败 HTTP ${r.status}: ${text.slice(0, 200)}`; if (i < tries - 1) { await sleep(1000 * (i + 1)); continue; } break; }
+        let eventId = '';
+        try { eventId = JSON.parse(text).event_id || ''; } catch { /* 下面报错 */ }
+        if (!eventId) { lastErr = 'ACE 未返回 event_id: ' + text.slice(0, 200); if (i < tries - 1) { await sleep(1000 * (i + 1)); continue; } break; }
+        return { eventId, space, callBase, auth };
+      } catch (e) {
+        lastErr = String(e && e.message || e);
+        if (i < tries - 1) await sleep(1000 * (i + 1));
+      }
     }
+    // 这个 Space 提交不上，换下一个候选 Space
   }
   throw new Error('ACE 提交失败（已重试）：' + lastErr);
 }
@@ -485,6 +500,7 @@ function cleanLyricText(text) {
 function sseHeaders(extra = {}) {
   return {
     'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': 'X-RateLimit-Remaining, X-Cache, X-Request-Id',
     'Cache-Control': 'no-cache, no-transform',
     'Content-Type': 'text/event-stream; charset=utf-8',
     'X-Accel-Buffering': 'no',
@@ -571,7 +587,7 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.13+20270101132906',
+        version: '1.14+20270101134726',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
@@ -707,6 +723,7 @@ export default {
             h.set('X-Cache', 'HIT');
             h.set('X-Request-Id', requestId);
             h.set('Access-Control-Allow-Origin', '*');
+            h.set('Access-Control-Expose-Headers', 'X-RateLimit-Remaining, X-Cache, X-Request-Id');
             return new Response(base64ToArray(hit), { status: 200, headers: h });
           }
         } catch { /* 缓存失败则继续正常请求 */ }
@@ -742,6 +759,7 @@ export default {
       h.set('X-Cache', 'MISS');
       h.set('X-Request-Id', requestId);
       h.set('Access-Control-Allow-Origin', '*');
+      h.set('Access-Control-Expose-Headers', 'X-RateLimit-Remaining, X-Cache, X-Request-Id');
       h.set('X-RateLimit-Remaining', String(rl.remaining));
       return new Response(buf, { status: 200, headers: h });
     }

@@ -24,6 +24,8 @@
 
 **v1.13（配额兜底 / 强一致限流版）**：日次数统计改走 Cloudflare **D1**（`[[d1_databases]]` binding `RATE_DB`，建表脚本 `worker/migrations/0001_rate_limits.sql`）——`INSERT … ON CONFLICT DO UPDATE SET n = n + 1 RETURNING n` 单条原子计数，多 isolate 同时打进来不再少计；`GET /api/health.rateLimitBackend` 会显示 `d1`，D1 没配或报错时自动退回 Upstash Redis → 内存 + KV。**失败退次数**：出歌失败/超时/用户取消、写词 502、语音试听 502 都把当天这次额度减 1（`refundTask` / `refundLimit`，只退一次），「12 次/天」不会再被瞬时故障吃掉；**ACE 瞬时故障自动重试一次**（免费 GPU 被占用/5xx，用任务里保存的原始请求重新排队，用户不用重新点）；任务接口返回统一过 `taskOut()`，不再把内部字段（IP、原始请求、日键）发给前端；前端补 `/api/metrics` 埋点（写词/出歌/语音/播放/下载/分享的成功与耗时，失败静默）；新增 MIT `LICENSE`，单测 68 个。
 
+**v1.14（小白体验版）**：**本机音频缓存**——出歌成功后把音频在浏览器 IndexedDB 留一份（最多 6 首，单首 >80MB 不存），作品本「试听」、载入作品、MV 取音频都优先用本地那份，免费版没开 R2 时上游临时链接过期也能播；**ACE 备用 Space 池**——`ACE_SPACE` 支持逗号分隔多个候选 Space（`aceSpaces()`），前一个提交不上自动换下一个，音频代理白名单同步放行池内主机；**剩余次数可见**——`/api/health.limits` 与响应头 `X-RateLimit-Remaining`（CORS 已暴露）驱动页面「今日免费额度」一行，出歌/写词/语音各显示 已用剩/上限；出歌报错统一翻成人话（公共 GPU 正忙 / 次数用完 / 网络不稳），仍保留「重试出歌」。单测 71 个。
+
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。

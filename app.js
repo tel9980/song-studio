@@ -30,7 +30,7 @@
   const FEELINGS = ['遗憾', '温柔', '想念', '不甘', '释怀', '勇敢', '孤单', '心动', '疲惫', '自由', '安静', '滚烫'];
 
   const $ = (id) => document.getElementById(id);
-  const state = { styles: new Set(['华语流行', '抒情慢歌']), songs: loadSongs(), current: null, engineReady: false };
+  const state = { styles: new Set(['华语流行', '抒情慢歌']), songs: loadSongs(), current: null, engineReady: false, limits: null, remaining: {} };
 
   // 引擎地址：部署后写入 <script>window.SONG_STUDIO_CONFIG={apiBase:'…'}</script> 即可切换
   const cfg = window.SONG_STUDIO_CONFIG || {};
@@ -67,6 +67,136 @@
     if (!el) return;
     if (isCorsSafeAudioUrl(url, API_BASE)) el.crossOrigin = 'anonymous';
     else el.removeAttribute('crossorigin');
+  }
+
+  /* ---------- 本机音频缓存（IndexedDB）----------
+   * 免费版没开对象存储，出歌返回的是上游临时链接，过一阵就失效。
+   * 出歌成功后把音频在浏览器本机留一份，作品本里优先播本地那份。 */
+  const AudioCache = (() => {
+    const DB_NAME = 'song_studio_audio';
+    const STORE = 'audio';
+    const META = 'meta';
+    const MAX_ITEMS = 6;                 // 只留最近 6 首，避免占满浏览器空间
+    const MAX_BLOB = 80 * 1024 * 1024;   // 单首超过 80MB 不缓存
+    let opening = null;
+    function open() {
+      if (opening) return opening;
+      opening = new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) { reject(new Error('no indexedDB')); return; }
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+          if (!db.objectStoreNames.contains(META)) db.createObjectStore(META);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('indexedDB open failed'));
+      }).catch((e) => { opening = null; throw e; });
+      return opening;
+    }
+    function done(t) {
+      return new Promise((resolve, reject) => {
+        t.oncomplete = () => resolve();
+        t.onerror = () => reject(t.error || new Error('idb tx failed'));
+        t.onabort = () => reject(t.error || new Error('idb tx aborted'));
+      });
+    }
+    function readReq(req, fallback) {
+      return new Promise((resolve) => {
+        req.onsuccess = () => resolve(req.result === undefined ? fallback : req.result);
+        req.onerror = () => resolve(fallback);
+      });
+    }
+    async function put(id, blob) {
+      if (!id || !blob || !blob.size || blob.size > MAX_BLOB) return false;
+      const db = await open();
+      const t = db.transaction([STORE, META], 'readwrite');
+      t.objectStore(STORE).put(blob, String(id));
+      t.objectStore(META).put(Date.now(), String(id));
+      await done(t);
+      await trim(MAX_ITEMS);
+      return true;
+    }
+    async function get(id) {
+      const db = await open();
+      const t = db.transaction(STORE, 'readonly');
+      return readReq(t.objectStore(STORE).get(String(id)), null);
+    }
+    async function has(id) {
+      const db = await open();
+      const t = db.transaction(META, 'readonly');
+      const v = await readReq(t.objectStore(META).get(String(id)), null);
+      return v !== null && v !== undefined;
+    }
+    async function del(id) {
+      try {
+        const db = await open();
+        const t = db.transaction([STORE, META], 'readwrite');
+        t.objectStore(STORE).delete(String(id));
+        t.objectStore(META).delete(String(id));
+        await done(t);
+      } catch { /* ignore */ }
+    }
+    async function trim(max) {
+      try {
+        const db = await open();
+        const t = db.transaction(META, 'readonly');
+        const store = t.objectStore(META);
+        const keys = await readReq(store.getAllKeys(), []);
+        const vals = await readReq(store.getAll(), []);
+        if (keys.length <= max) return;
+        const list = keys.map((k, i) => ({ k, at: Number(vals[i]) || 0 })).sort((a, b) => a.at - b.at);
+        const drop = list.slice(0, keys.length - max).map(x => x.k);
+        const t2 = db.transaction([STORE, META], 'readwrite');
+        for (const k of drop) { t2.objectStore(STORE).delete(k); t2.objectStore(META).delete(k); }
+        await done(t2);
+      } catch { /* ignore */ }
+    }
+    return { put, get, has, del };
+  })();
+
+  const audioObjectUrls = new Map();
+  /** 本机缓存里的音频优先（上游临时链接失效也能播），没有就用线上地址 */
+  async function songAudioUrl(song) {
+    if (!song) return '';
+    if (song.id !== undefined && audioObjectUrls.has(song.id)) return audioObjectUrls.get(song.id);
+    try {
+      if (song.id !== undefined) {
+        const blob = await AudioCache.get(song.id);
+        if (blob) {
+          const u = URL.createObjectURL(blob);
+          audioObjectUrls.set(song.id, u);
+          return u;
+        }
+      }
+    } catch { /* 读缓存失败就用线上地址 */ }
+    return song.audioUrl || '';
+  }
+  function dropAudioObjectUrl(id) {
+    const u = audioObjectUrls.get(id);
+    if (u) { try { URL.revokeObjectURL(u); } catch { /* ignore */ } audioObjectUrls.delete(id); }
+  }
+  /** 出歌成功后把音频在后台存一份到本机（失败不影响播放） */
+  async function cacheAudio(song, url) {
+    if (!song || song.id === undefined || !url) return;
+    try {
+      if (await AudioCache.has(song.id)) return;
+      const r = await fetch(url);
+      if (!r.ok) return;
+      const blob = await r.blob();
+      await AudioCache.put(song.id, blob);
+    } catch { /* 存不下就算了，线上地址还能播 */ }
+  }
+  /** 把一首歌的音频接到播放器上 */
+  async function attachAudio(song, { autoplay = false } = {}) {
+    const au = $('audio');
+    const url = await songAudioUrl(song);
+    if (!url) { au.removeAttribute('src'); $('player').classList.remove('show'); return ''; }
+    setMvCrossOrigin(au, url);
+    if (au.getAttribute('src') !== url) au.src = url;
+    $('player').classList.add('show');
+    if (autoplay) au.play().catch(() => {});
+    return url;
   }
 
   function loadSongs() {
@@ -172,6 +302,51 @@
     $('statusText').textContent = '网络不太顺：写词先用本地模板，MV 和字幕照常';
   }
 
+  /* ---------- 今日免费额度（服务端按 IP 计数，这里只做展示） ---------- */
+  const QUOTA_LABEL = { generate: '出歌', lyrics: '写词', tts: '语音' };
+  function setLimits(limits) {
+    if (!limits || typeof limits !== 'object') return;
+    state.limits = limits;
+    renderQuota();
+  }
+  /** 读响应头 X-RateLimit-Remaining，更新对应那一项的剩余次数 */
+  function noteRemaining(kind, res) {
+    try {
+      if (!res || !res.headers) return;
+      const raw = res.headers.get('X-RateLimit-Remaining');
+      if (raw === null || raw === '') return;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return;
+      state.remaining = state.remaining || {};
+      state.remaining[kind] = Math.max(0, n);
+      renderQuota();
+    } catch { /* ignore */ }
+  }
+  function renderQuota() {
+    const el = $('quotaHint');
+    if (!el) return;
+    const L = state.limits, R = state.remaining || {};
+    if (!L) { el.hidden = true; return; }
+    const parts = ['generate', 'lyrics', 'tts'].filter(k => typeof L[k] === 'number').map(k => {
+      const left = typeof R[k] === 'number' ? R[k] : L[k];
+      return `${QUOTA_LABEL[k]} ${left}/${L[k]}`;
+    });
+    if (!parts.length) { el.hidden = true; return; }
+    el.hidden = false;
+    el.textContent = '今日免费额度（每 IP 每天 0 点重置）：' + parts.join(' · ');
+  }
+
+  /** 把引擎/网络的技术报错翻译成人话 */
+  function friendlyEngineError(raw) {
+    const msg = String(raw || '').replace(/^Error:\s*/i, '').trim();
+    if (/ACE 上游报错|配额用尽|被占用/.test(msg)) return '免费出歌的公共 GPU 正忙，等一会儿再试（本次不扣次数）';
+    if (/ACE 提交失败|ACE 未返回|ACE 取结果失败/.test(msg)) return '免费出歌服务暂时连不上，稍后再试（本次不扣次数）';
+    if (/次数已用完|429/.test(msg)) return '今天的免费出歌次数用完了，明天 0 点重置';
+    if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) return '网络不太稳，连不上出歌服务，稍后再试';
+    if (/超时|timeout/i.test(msg)) return '等太久了，免费 GPU 可能排队较长，稍后再试';
+    return msg.slice(0, 140) || '出歌没成功';
+  }
+
   async function checkHealth() {
     if (!API_BASE) { setNeedKey(); return; }
     try {
@@ -189,6 +364,7 @@
       if (d && (d.suno || d.lyria)) setEngineReady();
       else if (d && d.ace) setFreeReady();
       else setNeedKey();
+      setLimits(d && d.limits);
     } catch (e) {
       state.engineReady = false;
       setOffline();
@@ -277,6 +453,7 @@
             method: 'POST', headers: apiHeaders(),
             body: JSON.stringify({ text, voice })
           });
+          noteRemaining('tts', r);
           if (!r.ok) {
             const d = await r.json().catch(() => ({}));
             const rid = r.headers.get('x-request-id');
@@ -352,7 +529,10 @@
       }
       if (e.key === ' ' && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'INPUT' && e.target.tagName !== 'SELECT') {
         e.preventDefault();
-        if (state.current && state.current.audioUrl) { $('audio').play().catch(() => {}); }
+        if (state.current && state.current.audioUrl) {
+          if ($('audio').getAttribute('src')) $('audio').play().catch(() => {});
+          else attachAudio(state.current, { autoplay: true }).catch(() => {});
+        }
         else if ($('mvAudio').src) { $('mvPlay').click(); }
         else { $('mvPlay').click(); }
       }
@@ -455,6 +635,7 @@
           method: 'POST', headers: Object.assign({ Accept: 'text/event-stream' }, apiHeaders()),
           body: JSON.stringify({ prompt: userPrompt, stream: true })
         }, 45000);
+        noteRemaining('lyrics', res);
         const ctype = String(res.headers.get('content-type') || '');
         if (res.ok && ctype.includes('text/event-stream') && res.body) {
           const text = await readSseLyrics(res, onDelta);
@@ -665,7 +846,7 @@
       state.engineReady = false; setNeedKey();
       toast('出歌要先配一次密钥（页面底部有步骤）');
     } else {
-      const detail = msg.replace(/^Error:\s*/i, '').slice(0, 140);
+      const detail = friendlyEngineError(msg);
       $('statusText').textContent = '歌词写好了 · 出歌没成功：' + detail;
       toast('出歌没成功，歌词还在', {
         label: '重试出歌',
@@ -720,13 +901,12 @@
       });
       if (!url) throw new Error('还没拿到音频');
       song.audioUrl = url;
+      saveSongs();
+      cacheAudio(song, url);
       if (state.current && state.current.id === song.id) {
-        setMvCrossOrigin($('audio'), url);
-        $('audio').src = url;
-        $('player').classList.add('show');
-        syncNextSteps();
+        attachAudio(song).then(() => syncNextSteps()).catch(() => {});
       }
-      saveSongs(); lastTaskClear();
+      lastTaskClear();
       $('statusText').textContent = '上次的出歌完成了 · 可以直接试听';
       toast('上次的出歌完成 🎧');
     } catch (e) {
@@ -759,6 +939,7 @@
           style: song.styles, mood: song.mood, voice: song.voice, length: song.length || $('length').value
         })
       });
+      noteRemaining('generate', res);
       if (!res.ok) {
         const j = await res.json().catch(() => ({}));
         throw new Error(j.error || ('引擎返回 ' + res.status));
@@ -783,6 +964,7 @@
       song.audioUrl = url;
       song.audioProvider = data.provider || 'ace';
       saveSongs(); syncNextSteps();
+      cacheAudio(song, url); // 后台存一份到本机，临时链接失效也能播
       $('statusText').textContent = '出歌完成 · 可以直接试听';
       toast('出歌完成 🎧');
       genOk = true;
@@ -891,9 +1073,7 @@
     $('storyboard').innerHTML = '<div class="empty">歌词已更新，点「生成 MV 分镜脚本」🎬</div>';
     if (!silent) saveDraft();
     if (s.audioUrl) {
-      setMvCrossOrigin($('audio'), s.audioUrl);
-      $('audio').src = s.audioUrl;
-      $('player').classList.add('show');
+      attachAudio(s).catch(() => {});
     } else {
       $('audio').removeAttribute('src');
       $('player').classList.remove('show');
@@ -921,6 +1101,8 @@
     } else if (del) {
       const i = Number(del.dataset.del);
       const s = state.songs[i]; if (!s) return;
+      dropAudioObjectUrl(s.id);
+      AudioCache.del(s.id);
       state.songs.splice(i, 1);
       saveSongs(); renderSongs();
       toast('已删除《' + s.title + '》', {
@@ -930,7 +1112,7 @@
     } else if (play) {
       const s = state.songs[Number(play.dataset.play)];
       if (!s || !s.audioUrl) return;
-      $('audio').src = s.audioUrl; $('player').classList.add('show'); $('audio').play();
+      attachAudio(s, { autoplay: true }).catch(() => {});
     }
   });
 
@@ -1593,8 +1775,8 @@
     a.addEventListener('ended', () => { mvStopLoop(); });
     a.addEventListener('loadedmetadata', () => { mvRefreshTimeline(); drawMv(a.currentTime || 0); });
 
-    $('mvUseSong').addEventListener('click', () => {
-      const url = state.current && state.current.audioUrl;
+    $('mvUseSong').addEventListener('click', async () => {
+      const url = await songAudioUrl(state.current);
       if (!url) return toast('还没有成曲音频：写好词自动出歌后这里就能用，也可以选本机音频');
       setMvCrossOrigin(a, url);
       a.src = url; a.load(); mvRefreshTimeline();

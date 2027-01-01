@@ -260,3 +260,40 @@ describe('refundLimit（v1.13 失败退次数）', () => {
     expect(mem.get('rl:2027-01-01:generate:1.2.3.4').count).toBe(2);
   });
 });
+
+describe('ACE 备用 Space 池（v1.14）', () => {
+  const DEPS = { ACE_SPACE_DEFAULT: 'https://a.hf.space' };
+  it('没配 ACE_SPACE 时用默认 Space', () => {
+    const fn = loadWorkerFn('aceSpaces', fetch, DEPS);
+    expect(fn({})).toEqual(['https://a.hf.space']);
+    expect(fn(null)).toEqual(['https://a.hf.space']);
+  });
+  it('支持逗号/中文逗号/空白分隔，去掉尾部斜杠并去重', () => {
+    const fn = loadWorkerFn('aceSpaces', fetch, DEPS);
+    expect(fn({ ACE_SPACE: 'https://a.hf.space/, https://b.hf.space，https://a.hf.space' }))
+      .toEqual(['https://a.hf.space', 'https://b.hf.space']);
+    expect(fn({ ACE_SPACE: '  ,  ' })).toEqual(['https://a.hf.space']);
+  });
+  it('第一个 Space 提交失败时自动换下一个', async () => {
+    const calls = [];
+    const fakeFetch = async (url) => {
+      calls.push(url);
+      if (url.startsWith('https://a.hf.space')) {
+        return { ok: false, status: 503, text: async () => 'busy' };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ event_id: 'evt-1' }) };
+    };
+    const fn = loadWorkerFn('aceSubmit', fakeFetch, {
+      aceSpaces: () => ['https://a.hf.space', 'https://b.hf.space'],
+      aceCaption: () => 'cap',
+      cleanLyricsForAce: (x) => x,
+      aceDuration: () => 60,
+      sleep: async () => {}
+    });
+    const r = await fn({ HF_TOKEN: 't' }, { voice: '女声', lyrics: 'hello', length: 'short' });
+    expect(r.eventId).toBe('evt-1');
+    expect(r.space).toBe('https://b.hf.space');
+    expect(calls[0]).toContain('a.hf.space');
+    expect(calls.some(u => u.includes('b.hf.space'))).toBe(true);
+  });
+});

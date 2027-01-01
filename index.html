@@ -240,6 +240,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
         <span class="led" aria-hidden="true"></span><span id="statusText" role="status" aria-live="polite">正在检查音频引擎…</span>
         <button class="btn btn-ghost" id="cancelAudio" hidden>取消</button>
       </div>
+      <div class="hint" id="quotaHint" hidden style="margin:8px 0 2px"></div>
       <div class="field">
         <label for="songTitle">歌名</label>
         <input id="songTitle" placeholder="点左侧按钮后自动生成" readonly>
@@ -420,12 +421,12 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     </p>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.13（AI 写词 + 免费出歌 + 失败自动退次数 + 用量埋点 + 歌词 MV）</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.14（AI 写词 + 免费出歌 + 本机音频缓存 + 额度可见 + 歌词 MV）</footer>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="lib/song-utils.js?v=20270101132906"></script>
-<script src="app.js?v=20270101132906"></script>
+<script src="lib/song-utils.js?v=20270101134726"></script>
+<script src="app.js?v=20270101134726"></script>
 <!-- vendor/ccapture.umd.min.js 改为点「导出 MP4」时按需加载（见 app.js loadCcapture），首屏不再下载 114KB -->
 </body>
 </html>
