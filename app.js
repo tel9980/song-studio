@@ -396,6 +396,15 @@
       $('idea').value = (p === $('idea').value && PRESETS.length > 1) ? PRESETS[(PRESETS.indexOf(p) + 1) % PRESETS.length] : p;
       $('idea').focus();
     });
+    $('demoBtn').addEventListener('click', () => {
+      // 一键示例：本地模板秒出一首，不耗 AI 写词和出歌额度，小白点一下就能看到完整效果
+      const p = PRESETS[Math.floor(Math.random() * PRESETS.length)];
+      $('idea').value = p;
+      $('lyricMode').value = 'local';
+      generate(false).then(() => {
+        toast('这是示例（本地模板秒出、不扣额度）· 想试 AI 写词就点「↻ 用 AI 重写」');
+      });
+    });
 
     $('genBtn').addEventListener('click', () => generate(false));
     $('regenBtn').addEventListener('click', () => generate(true));
@@ -623,7 +632,7 @@
         const res = await fetchTimed(API_BASE + '/api/lyrics', {
           method: 'POST', headers: Object.assign({ Accept: 'text/event-stream' }, apiHeaders()),
           body: JSON.stringify({ prompt: userPrompt, stream: true })
-        }, 45000);
+        }, 25000);
         noteRemaining('lyrics', res);
         const ctype = String(res.headers.get('content-type') || '');
         if (res.ok && ctype.includes('text/event-stream') && res.body) {
@@ -641,7 +650,7 @@
         const res = await fetchTimed(LYRIC_API, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ model, messages: [{ role: 'user', content: userPrompt }] })
-        }, 25000);
+        }, 12000);
           if (!res.ok) {
             if (res.status === 402 || res.status === 429) { aiCoolDown(); throw new Error('AI 暂时被限流'); }
             throw new Error('HTTP ' + res.status);
@@ -783,7 +792,14 @@
         source = 'ai';
       } catch (e) {
         lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed, length);
-        toast('网络不太顺，先用本地模板写好了一版');
+        const limited = /限流|402|429|too many|FREE_LIMIT|Free limit/i.test(String(e && e.message || e));
+        if (limited) {
+          // 被限流就别再让用户反复撞墙：下次直接走本地模板，想重试 AI 可以点「↻ 用 AI 重写」
+          $('lyricMode').value = 'local';
+          toast('AI 写词今天的额度用完了，已用本地模板写好一版（不扣额度）');
+        } else {
+          toast('AI 写词没成功，已用本地模板写好一版 · 稍后可点「↻ 用 AI 重写」');
+        }
       }
     } else {
       lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed, length);
@@ -1826,6 +1842,10 @@
     if (!canRec) {
       $('mvRec').hidden = true;
       $('mvRecNote').hidden = false;
+    }
+    // 手机上录 MV 容易卡 / 没声音：给一条更实际的路径（下载字幕 → 剪映）
+    if (window.matchMedia && window.matchMedia('(max-width: 720px), (pointer: coarse)').matches) {
+      $('mobileMvHint').hidden = false;
     }
   }
 

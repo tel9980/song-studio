@@ -34,6 +34,7 @@ const MEM = new Map();   // 没配 KV 时的兜底任务表
 const RL_MEM = new Map(); // 限流计数器（内存为主，跨 isolate 可能轻微少计，保守安全）
 
 const LIMITS = { generate: 12, lyrics: 40, tts: 20 }; // 每 IP 每日上限（防止免费额度被刷）
+const GLOBAL_LIMITS = { generate: 200 }; // 全站每日总上限（保护免费 GPU 额度，可用 GLOBAL_DAILY_LIMIT 覆盖）
 const METRIC_EVENTS = new Set(['generate', 'lyrics', 'tts', 'mv', 'play', 'download', 'share']); // /api/metrics 只认这几个事件名
 const ACE_TIMEOUT_MS = 240000; // ACE 排队 + 生成总时限
 const LYRIC_CACHE_TTL = 86400; // 写词结果缓存 24 小时，减少 Pollinations 429
@@ -245,6 +246,70 @@ async function checkLimit(env, kind, ip) {
   return { ok: true, remaining: Math.max(0, cap - startCount - 1), backend: 'kv' };
 }
 
+/* ---------- 全站每日总上限：所有 IP 共用一份计数，防止免费 GPU 被刷爆 ----------
+ * 与 checkLimit 同一套后端顺序（D1 原子 → 内存 + KV）。返回 null 表示该 kind 未启用总上限。 */
+async function checkGlobalLimit(env, kind, day) {
+  const cap = Number(env && env.GLOBAL_DAILY_LIMIT) || GLOBAL_LIMITS[kind] || 0;
+  if (!cap) return null;
+  day = day || isoDay();
+  const key = `rl:${day}:global:${kind}`;
+  const db = env && env.RATE_DB;
+  if (db && typeof db.prepare === 'function') {
+    try {
+      const row = await db.prepare(
+        'INSERT INTO rate_limits (k, n, day) VALUES (?, 1, ?) ON CONFLICT(k) DO UPDATE SET n = n + 1 RETURNING n'
+      ).bind(key, day).first();
+      const count = Number(row && row.n) || 1;
+      // 超限的请求不该继续把总计数往上堆（否则越拒越多，退款也退不回来）
+      if (count > cap) {
+        try { await db.prepare('UPDATE rate_limits SET n = n - 1 WHERE k = ? AND n > 0').bind(key).run(); } catch { /* ignore */ }
+      }
+      return { ok: count <= cap, remaining: Math.max(0, cap - count), backend: 'd1', day };
+    } catch { /* 落到内存 + KV */ }
+  }
+  const now = Date.now();
+  const m = RL_MEM.get(key);
+  let count;
+  if (m && m.day === day && m.exp > now) {
+    count = m.count + 1;
+  } else {
+    let kvCount = 0;
+    if (env && env.TASKS_KV) {
+      try { kvCount = Number(await env.TASKS_KV.get(key)) || 0; } catch { /* ignore */ }
+    }
+    count = kvCount + 1;
+  }
+  // 超限的请求把刚加的这一笔退掉，计数停在 cap（否则越拒越多，退款也退不回来）
+  const stored = count > cap ? cap : count;
+  RL_MEM.set(key, { count: stored, day, exp: now + 86400000 });
+  if (env && env.TASKS_KV) {
+    try { await env.TASKS_KV.put(key, String(stored), { expirationTtl: secondsUntilEndOfDay() }); } catch { /* ignore */ }
+  }
+  return { ok: count <= cap, remaining: Math.max(0, cap - count), backend: 'kv', day };
+}
+
+/** 全站总上限的退款（与 refundLimit 同策略，退不动就算了） */
+async function refundGlobalLimit(env, kind, day) {
+  day = day || isoDay();
+  const key = `rl:${day}:global:${kind}`;
+  let done = false;
+  if (env && env.RATE_DB && typeof env.RATE_DB.prepare === 'function') {
+    try {
+      const r = await env.RATE_DB.prepare('UPDATE rate_limits SET n = n - 1 WHERE k = ? AND n > 0').bind(key).run();
+      if (r && (r.meta?.changes ?? r.changes ?? 0) > 0) done = true;
+    } catch { /* ignore */ }
+  }
+  const m = RL_MEM.get(key);
+  if (m && m.count > 0) { m.count -= 1; done = true; }
+  if (env && env.TASKS_KV) {
+    try {
+      const cur = Number(await env.TASKS_KV.get(key)) || 0;
+      if (cur > 0) { await env.TASKS_KV.put(key, String(cur - 1), { expirationTtl: secondsUntilEndOfDay() }); done = true; }
+    } catch { /* ignore */ }
+  }
+  return done;
+}
+
 /* ---------- 任务表 ---------- */
 async function taskSet(env, id, data, ttl = 7200) {
   if (env && env.TASKS_KV) {
@@ -294,7 +359,9 @@ function aceRetryable(err) {
 async function refundTask(env, t) {
   if (!t || t.refunded || !t.ip) return false;
   t.refunded = true;
-  return refundLimit(env, 'generate', t.ip, t.rlDay);
+  const ok = await refundLimit(env, 'generate', t.ip, t.rlDay);
+  await refundGlobalLimit(env, 'generate', t.rlDay); // 总上限也退回一次，退不动就算了
+  return ok;
 }
 
 async function lyricCacheKey(prompt) {
@@ -587,7 +654,7 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.14+20270101134936',
+        version: '1.15+20270101135613',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
@@ -776,6 +843,12 @@ export default {
       const ip = clientIp(request);
       const rl = await checkLimit(env, 'generate', ip);
       if (!rl.ok) return json({ error: '今日出歌次数已用完，明天再来（写词和 MV 仍可正常使用）' }, 429, { 'X-RateLimit-Remaining': '0' });
+      // 全站每日总名额：个人次数还有，但全站额度用完时不再放行
+      const gl = await checkGlobalLimit(env, 'generate', rl.day || isoDay());
+      if (gl && !gl.ok) {
+        await refundLimit(env, 'generate', ip, rl.day || isoDay()); // 把刚扣的个人次数退回
+        return json({ error: '今天全站免费出歌名额用完了，明天再来（写词和 MV 仍可正常使用）' }, 429, { 'X-RateLimit-Remaining': String(rl.remaining) });
+      }
 
       const taskId = crypto.randomUUID();
       const h = { 'X-RateLimit-Remaining': String(rl.remaining) };

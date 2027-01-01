@@ -297,3 +297,52 @@ describe('ACE 备用 Space 池（v1.14）', () => {
     expect(calls.some(u => u.includes('b.hf.space'))).toBe(true);
   });
 });
+
+// ---- v1.14 全站每日总上限 ----
+describe('checkGlobalLimit / refundGlobalLimit（v1.14 全站总名额）', () => {
+  const GLOBAL_DEPS = {
+    ...RATE_DEPS,
+    RL_MEM: new Map(),
+    GLOBAL_LIMITS: { generate: 200 }
+  };
+
+  it('D1 原子计数：第 3 次超全站上限', async () => {
+    let n = 0;
+    const db = { prepare: () => ({ bind: () => ({ first: async () => ({ n: ++n }), run: async () => ({ meta: { changes: 0 } }) }) }) };
+    const fn = loadWorkerFn('checkGlobalLimit', fetch, GLOBAL_DEPS);
+    const env = { RATE_DB: db, GLOBAL_DAILY_LIMIT: '2' };
+    expect(await fn(env, 'generate', '2027-01-01')).toEqual({ ok: true, remaining: 1, backend: 'd1', day: '2027-01-01' });
+    expect(await fn(env, 'generate', '2027-01-01')).toEqual({ ok: true, remaining: 0, backend: 'd1', day: '2027-01-01' });
+    expect(await fn(env, 'generate', '2027-01-01')).toEqual({ ok: false, remaining: 0, backend: 'd1', day: '2027-01-01' });
+  });
+
+  it('没配 D1 时走内存 + KV，仍能拦住超限', async () => {
+    const store = new Map();
+    const kv = { get: async k => store.get(k), put: async (k, v) => store.set(k, v) };
+    const fn = loadWorkerFn('checkGlobalLimit', fetch, { ...GLOBAL_DEPS, RL_MEM: new Map() });
+    const env = { TASKS_KV: kv, GLOBAL_DAILY_LIMIT: '2' };
+    expect((await fn(env, 'generate', '2027-01-01')).ok).toBe(true);
+    expect((await fn(env, 'generate', '2027-01-01')).ok).toBe(true);
+    const third = await fn(env, 'generate', '2027-01-01');
+    expect(third.ok).toBe(false);
+    expect(third.backend).toBe('kv');
+  });
+
+  it('该 kind 没启用总上限时返回 null', async () => {
+    const fn = loadWorkerFn('checkGlobalLimit', fetch, GLOBAL_DEPS);
+    expect(await fn({}, 'lyrics', '2027-01-01')).toBe(null);
+  });
+
+  it('refundGlobalLimit 能把多扣的一次退回去', async () => {
+    const store = new Map();
+    const kv = { get: async k => store.get(k), put: async (k, v) => store.set(k, v) };
+    const mem = new Map();
+    const fn = loadWorkerFn('checkGlobalLimit', fetch, { ...GLOBAL_DEPS, RL_MEM: mem });
+    const refund = loadWorkerFn('refundGlobalLimit', fetch, { ...GLOBAL_DEPS, RL_MEM: mem });
+    const env = { TASKS_KV: kv, GLOBAL_DAILY_LIMIT: '1' };
+    expect((await fn(env, 'generate', '2027-01-01')).ok).toBe(true);
+    expect((await fn(env, 'generate', '2027-01-01')).ok).toBe(false);
+    await refund(env, 'generate', '2027-01-01');
+    expect((await fn(env, 'generate', '2027-01-01')).ok).toBe(true);
+  });
+});

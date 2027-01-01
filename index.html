@@ -175,7 +175,10 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     <div class="card">
       <div class="section-title"><span class="dot"></span>1. 说说你想写什么歌</div>
       <div class="presets" id="presets"></div>
-      <button class="btn btn-ghost" id="randomIdea" style="margin-bottom:16px">🎲 没想法？随机来一句</button>
+      <div class="btnrow" style="margin-bottom:16px">
+        <button class="btn btn-ghost" id="randomIdea">🎲 没想法？随机来一句</button>
+        <button class="btn btn-ghost" id="demoBtn">🎁 一键看示例（直接生成一首）</button>
+      </div>
       <div class="field">
         <label for="idea">一句话灵感（越具体越好）</label>
         <textarea id="idea" placeholder="例如：毕业那天下着雨，我在站台等一班再也不会来的车，想写成一首温柔又有点遗憾的华语流行……"></textarea>
@@ -342,6 +345,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
         </div>
         <div class="recprogress" id="mvRecProgress" hidden><span id="mvRecText">录制中…</span><div class="recbar"><i id="mvRecBar"></i></div></div>
         <div class="hint" id="mvRecNote" hidden>这个浏览器不支持录制视频（iPhone / Safari 也常不支持录音频轨）。可以直接下载字幕，拖进剪映做视频。</div>
+        <div class="hint" id="mobileMvHint" hidden>📱 手机上直接录 MV 容易卡或没声音：可以先「下载字幕」拿到 .srt，在剪映里配画面；要导出成片建议用电脑浏览器。</div>
         <audio id="mvAudio" controls style="width:100%;margin-top:12px"></audio>
         <div class="hint">没有音频也能预览（按歌曲时长自动推进）；有本机音频的话，录出来的视频会带声音。</div>
         <details class="adv" style="margin-top:12px">
@@ -421,12 +425,12 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     </p>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.14（AI 写词 + 免费出歌 + 本机音频缓存 + 额度可见 + 歌词 MV）</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.15（AI 写词 + 免费出歌 + 一键示例 + 本机音频缓存 + 歌词 MV）</footer>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="lib/song-utils.js?v=20270101134936"></script>
-<script src="app.js?v=20270101134936"></script>
+<script src="lib/song-utils.js?v=20270101135613"></script>
+<script src="app.js?v=20270101135613"></script>
 <!-- vendor/ccapture.umd.min.js 改为点「导出 MP4」时按需加载（见 app.js loadCcapture），首屏不再下载 114KB -->
 </body>
 </html>
