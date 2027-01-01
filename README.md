@@ -12,6 +12,8 @@
 
 **v1.7（体验与运维版）**：草稿自动保存（刷新不丢灵感/歌词）、取消出歌同步写 `POST /api/task/:id/cancel` 停止轮询并说明远端任务边界、`/api/lyrics` 按 prompt hash 缓存 24h 减少 429、MV 支持 16:9 / 9:16 竖屏切换与自动折行、Canvas 背景/字宽缓存降低录制掉帧、歌词金句分享图与一键复制社媒文案、可选 R2 成曲永久归档、发布回滚脚本 `scripts/rollback.sh` 与无头浏览器 UI 冒烟测试。
 
+**v1.8（Pollinations 密钥版）**：Worker Secret 新增 `POLLINATIONS_KEY`（`sk_` 服务端密钥，仅存 Worker），`/api/lyrics` 改走 `https://gen.pollinations.ai/v1/chat/completions` 带密钥调用，绕开匿名档「每网络每天 30 次」的 402 限额（未配密钥时自动回退旧免费端点与本地模板）；新增 `POST /api/tts` + 页面「🗣 语音试听」，用 `openai/tts-1` 朗读歌词（6 种音色，朗读而非演唱），key 不进前端。
+
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。

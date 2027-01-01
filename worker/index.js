@@ -1,16 +1,18 @@
 /**
- * 一语成歌 · 音频引擎 Worker（v1.7）
+ * 一语成歌 · 音频引擎 Worker（v1.8）
  * 协议：
  *   GET  /api/health                  -> {ok, service, suno, lyria, ace, kv, r2, auth, limits}
  *   GET  /api/file/:key               -> 从 R2 读取永久归档音频（启用 R2 后）
  *   POST /api/generate {title,prompt,lyrics,style,mood,voice,length} -> {taskId, provider} (202) / {audioUrl}
  *   GET  /api/task/:id                -> {status, audioUrl?, error?}
  *   POST /api/lyrics {prompt}         -> {text, model}   （AI 写词的同域代理）
+ *   POST /api/tts {text,voice?,model?} -> audio/mpeg     （歌词/文本语音试听，同域代理）
  *   GET  /api/audio?u=<url>           -> 音频代理（白名单域名，带 CORS + Range）
  * 音频后端（在 CF Worker Secrets 里配，不进源码）：
  *   - SUNO_API_KEY + SUNO_API_BASE（默认 https://api.sunoapi.org/api/v1）
  *   - LYRIA_API_KEY + LYRIA_API_BASE（Gemini 兼容端点）
  *   - HF_TOKEN：免费 Hugging Face 账号 token，走公共 ACE-Step Space 出带人声的整首歌（零费用）
+ *   - POLLINATIONS_KEY：Pollinations sk_ 密钥，用于 AI 写词与 TTS 语音试听（仅服务端）
  *   - ACCESS_TOKEN（可选）：给 /api/generate 与 /api/lyrics 加一道 Bearer 口令
  * 任务表与限流优先存 KV（binding TASKS_KV），没配 KV 时退回 isolate 内存 Map。
  */
@@ -27,6 +29,8 @@ const MEM = new Map(); // 没配 KV 时的兜底任务表 / 限流表
 const LIMITS = { generate: 12, lyrics: 40 }; // 每 IP 每日上限（防止免费额度被刷）
 const ACE_TIMEOUT_MS = 240000; // ACE 排队 + 生成总时限
 const LYRIC_CACHE_TTL = 86400; // 写词结果缓存 24 小时，减少 Pollinations 429
+const POLLINATIONS_BASE = 'https://gen.pollinations.ai';
+const TTS_VOICES = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'];
 
 /* ---------- 简单限流 / 可选口令 ---------- */
 function clientIp(request) {
@@ -246,10 +250,11 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.7',
+        version: '1.8',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
+        pollinations: !!env.POLLINATIONS_KEY,
         kv: !!env.TASKS_KV,
         r2: !!env.AUDIO_BUCKET,
         auth: !!env.ACCESS_TOKEN,
@@ -304,13 +309,19 @@ export default {
           }
         } catch { /* 缓存失败则继续正常请求 */ }
       }
-      const models = ['openai', 'openai-fast'];
+      const models = env.POLLINATIONS_KEY
+        ? ['openai/gpt-5.4-nano', 'tencent/hy4.1-flash']
+        : ['openai', 'openai-fast'];
       let lastErr = '';
       for (const model of models) {
         try {
-          const r = await fetch('https://text.pollinations.ai/openai', {
+          const headers = { 'Content-Type': 'application/json' };
+          if (env.POLLINATIONS_KEY) headers.Authorization = 'Bearer ' + env.POLLINATIONS_KEY;
+          const r = await fetch(env.POLLINATIONS_KEY
+            ? POLLINATIONS_BASE + '/v1/chat/completions'
+            : 'https://text.pollinations.ai/openai', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
             body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }] })
           });
           if (!r.ok) {
@@ -333,6 +344,41 @@ export default {
         } catch (e) { lastErr = String(e && e.message || e); }
       }
       return json({ error: 'AI 写词暂时不可用：' + lastErr }, 502);
+    }
+
+    /* ---- 语音试听（TTS）：key 只在 Worker 侧使用，浏览器不接触第三方 ---- */
+    if (url.pathname === '/api/tts' && request.method === 'POST') {
+      if (!checkAuth(request, env)) return json({ error: '访问口令不对' }, 401);
+      if (!env.POLLINATIONS_KEY) return json({ error: '未配置 POLLINATIONS_KEY，语音试听不可用' }, 503);
+      const rl = await checkLimit(env, 'lyrics', clientIp(request));
+      if (!rl.ok) return json({ error: '今日语音试听次数已用完，明天再试' }, 429, { 'X-RateLimit-Remaining': '0' });
+      let body;
+      try { body = await request.json(); } catch { return json({ error: '请求体需为 JSON' }, 400); }
+      const text = body && typeof body.text === 'string' ? body.text.trim() : '';
+      if (!text) return json({ error: '缺少 text' }, 400, { 'X-RateLimit-Remaining': String(rl.remaining) });
+      if (text.length > 2000) return json({ error: '文本过长（最多 2000 字）' }, 400);
+      const voice = TTS_VOICES.includes(body.voice) ? body.voice : 'nova';
+      const model = ['openai/tts-1', 'openai/tts-1-hd'].includes(body.model) ? body.model : 'openai/tts-1';
+      let up;
+      try {
+        up = await fetch(POLLINATIONS_BASE + '/v1/audio/speech', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + env.POLLINATIONS_KEY, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, voice, input: text })
+        });
+      } catch (e) {
+        return json({ error: '语音服务连接失败：' + String(e && e.message || e) }, 502);
+      }
+      if (!up.ok || !up.body) {
+        const detail = (await up.text().catch(() => '')).slice(0, 200);
+        return json({ error: '语音生成失败 HTTP ' + up.status + ' ' + detail }, 502);
+      }
+      const h = new Headers();
+      h.set('Content-Type', up.headers.get('Content-Type') || 'audio/mpeg');
+      h.set('Cache-Control', 'private, max-age=3600');
+      h.set('Access-Control-Allow-Origin', '*');
+      h.set('X-RateLimit-Remaining', String(rl.remaining));
+      return new Response(up.body, { status: 200, headers: h });
     }
 
     if (url.pathname === '/api/generate' && request.method === 'POST') {

@@ -252,6 +252,22 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
         <button class="btn btn-ghost" id="regenBtn">✍️ 换一版词</button>
         <button class="btn btn-ghost" id="exportBtn">⬇️ 导出 .txt</button>
         <button class="btn btn-ghost" id="retryAi" hidden>↻ 用 AI 重写</button>
+        <button class="btn btn-ghost" id="ttsBtn">🗣 语音试听</button>
+      </div>
+      <div id="ttsBox" hidden style="margin-top:10px">
+        <div class="btnrow">
+          <label for="ttsVoice" style="font-size:13px;color:var(--muted);align-self:center">音色</label>
+          <select id="ttsVoice" class="btn btn-ghost" style="padding:7px 10px">
+            <option value="nova" selected>nova（女声）</option>
+            <option value="alloy">alloy</option>
+            <option value="echo">echo</option>
+            <option value="fable">fable</option>
+            <option value="onyx">onyx（男声）</option>
+            <option value="shimmer">shimmer</option>
+          </select>
+          <button class="btn btn-ghost" id="ttsStop" hidden>⏹ 停止</button>
+        </div>
+        <audio id="ttsAudio" controls style="width:100%;margin-top:10px;height:42px"></audio>
       </div>
       <div class="nextsteps" id="nextSteps" hidden>
         <span>下一步：</span>
@@ -358,7 +374,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     <summary>⚙️ 免费方案与音频引擎配置（进阶，小白可以先跳过）</summary>
     <p style="font-size:13px;color:var(--muted);margin-top:10px">
       打开页面会自动检查音频引擎：如果没配密钥，页面顶部会提示「出歌待配 Key」，此时写词和 MV 功能照常可用。<br>
-      写词走免费 AI（浏览器直连，另外也有同域代理，失败会自动回退本地模板）。<br>
+      写词优先走同域代理（Worker 配 <code>POLLINATIONS_KEY</code> 后使用带密钥的 gen.pollinations.ai，避免匿名 402 限额；未配密钥时回退免费直连与本地模板）。<br>
        音频已部署 Cloudflare Worker <code>https://song-studio-api.tel9980-fb9.workers.dev</code>（标准 <code>POST /api/generate</code> 返回 202 + <code>GET /api/task/:id</code> 轮询，不会长请求超时）。
        为防免费额度被刷，按 IP 限制每日 12 次出歌 / 40 次 AI 写词；如需再加一道口令，可在 Worker Secrets 配 <code>ACCESS_TOKEN</code>（前端需设置 <code>window.SONG_STUDIO_CONFIG.token</code>）。
       在 <b>Worker Settings → Secrets</b> 配任意密钥即可真正出歌：
@@ -373,7 +389,11 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
    在 Worker Secrets 加 HF_TOKEN（fine-grained，仅勾 Inference）即可；
    Worker 提交后由 /api/task/:id 轮询公共 ACE-Step Space，出带人声的整首歌，约 10–40 秒（公共 GPU 排队时可能更久）
 
-④ 本机免费 GPU（离线）
+④ Pollinations（AI 写词 + 歌词语音试听）
+   在 Worker Secrets 加 POLLINATIONS_KEY（sk_ 开头的服务端密钥，仅存 Worker，不进前端），
+   写词改走 gen.pollinations.ai/v1/chat/completions，页面「🗣 语音试听」可用（TTS 朗读歌词，非演唱）
+
+⑤ 本机免费 GPU（离线）
    ACE-Step-1.5：https://github.com/ACE-Music/ACE-Step-1.5
    YuE2：https://github.com/multimodal-art-projection/YuE
    启动本地服务后设置 window.SONG_STUDIO_CONFIG.apiBase = "http://localhost:..."</pre>
@@ -385,11 +405,11 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     </p>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.7（AI 写词 + 免费出歌 + 歌词 MV）</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.8（AI 写词 + 免费出歌 + 歌词语音试听 + 歌词 MV）</footer>
 </div>
 <div class="toast" id="toast"></div>
 
-<script src="app.js?v=20270101031951"></script>
-<script>if('serviceWorker' in navigator && /^https?:/.test(location.protocol)) navigator.serviceWorker.register('./sw.js?v=20270101031951').catch(()=>{});</script>
+<script src="app.js?v=20270101061101"></script>
+<script>if('serviceWorker' in navigator && /^https?:/.test(location.protocol)) navigator.serviceWorker.register('./sw.js?v=20270101061101').catch(()=>{});</script>
 </body>
 </html>

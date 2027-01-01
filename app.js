@@ -1,4 +1,4 @@
-/* 一语成歌 · 前端逻辑 v1.7（零依赖） */
+/* 一语成歌 · 前端逻辑 v1.8（零依赖） */
 (function () {
   'use strict';
 
@@ -187,6 +187,51 @@
     $('copyLyrics').addEventListener('click', () => copy($('lyrics').value, '歌词已复制'));
     $('copyPrompt').addEventListener('click', () => copy($('prompt').value, '提示词已复制'));
     $('exportBtn').addEventListener('click', exportTxt);
+    let ttsUrl = null;
+    const ttsAudio = $('ttsAudio');
+    function stopTts() {
+      ttsAudio.pause();
+      if (ttsUrl) { URL.revokeObjectURL(ttsUrl); ttsUrl = null; }
+      ttsAudio.removeAttribute('src');
+      $('ttsStop').hidden = true;
+    }
+    ttsAudio.addEventListener('ended', stopTts);
+    $('ttsStop').addEventListener('click', stopTts);
+    $('ttsBtn').addEventListener('click', async () => {
+      if (!API_BASE) { toast('未配置音频引擎地址'); return; }
+      const text = $('lyrics').value.trim();
+      if (!text) { toast('请先生成或填写歌词'); return; }
+      const btn = $('ttsBtn');
+      if (!btn.disabled) {
+        stopTts();
+        btn.disabled = true;
+        btn.textContent = '⏳ 生成中…';
+        try {
+          const r = await fetch(API_BASE + '/api/tts', {
+            method: 'POST', headers: apiHeaders(),
+            body: JSON.stringify({ text, voice: $('ttsVoice').value })
+          });
+          if (!r.ok) {
+            const d = await r.json().catch(() => ({}));
+            throw new Error(d.error || 'HTTP ' + r.status);
+          }
+          const blob = await r.blob();
+          ttsUrl = URL.createObjectURL(blob);
+          ttsAudio.src = ttsUrl;
+          $('ttsBox').hidden = false;
+          $('ttsStop').hidden = false;
+          await ttsAudio.play();
+          toast('语音试听已就绪（朗读，非演唱）');
+        } catch (e) {
+          toast('语音试听失败：' + (e && e.message || e));
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '🗣 语音试听';
+        }
+      } else {
+        stopTts();
+      }
+    });
     $('cancelAudio').addEventListener('click', () => {
       if (engineCtl) engineCtl.abort();
       const id = state.lastTaskId;
