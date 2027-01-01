@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 // 一语成歌 · Worker 冒烟测试（不消耗 HF 出歌额度；--generate 才实测异步出歌）
 // 本机走代理时 TLS 由代理中间证书签发，仅本测试脚本放宽校验；生产 Worker 不受影响
+import { readFileSync } from 'node:fs';
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 const BASE = process.env.API_BASE || 'https://song-studio-api.tel9980-fb9.workers.dev';
 const SITE = process.env.SITE || 'https://mc.1211.cc.cd';
+// 版本号单一来源：package.json（1.10.0 → v1.10），别再在脚本里写死
+const SITE_VERSION = 'v' + JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  .version.split('.').slice(0, 2).join('.');
 let fail = 0;
 const ok = (name, cond, extra = '') => {
   console.log(`${cond ? '✅' : '❌'} ${name}${extra ? ' — ' + extra : ''}`);
@@ -59,7 +63,7 @@ async function run() {
 
   const site = await req(SITE + '/');
   const html = await site.text();
-  ok('站点可访问且为 v1.10', site.status === 200 && html.includes('v1.10'), 'HTTP ' + site.status);
+  ok(`站点可访问且为 ${SITE_VERSION}`, site.status === 200 && html.includes(SITE_VERSION), 'HTTP ' + site.status);
 
   // 写词带 Key 调用 gen.pollinations.ai（使用全新 prompt 避开 KV 缓存）
   const freshPrompt = 'pollinations-key-check-' + Date.now() + ': 写一句关于清晨的歌词';

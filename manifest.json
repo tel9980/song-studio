@@ -1,0 +1,17 @@
+{
+  "name": "一语成歌 · 小白 AI 写歌工作台",
+  "short_name": "一语成歌",
+  "description": "一句话写成一首歌：AI 写词、歌词 MV、字幕和视频，全部免费，不用懂乐理。",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0d17",
+  "theme_color": "#0b0d17",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

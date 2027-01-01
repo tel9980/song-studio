@@ -1,5 +1,5 @@
 /**
- * 一语成歌 · 音频引擎 Worker（v1.10）
+ * 一语成歌 · 音频引擎 Worker（v1.11）
  * 协议：
  *   GET  /api/health                  -> {ok, service, suno, lyria, ace, kv, r2, auth, limits}
  *   GET  /api/file/:key               -> 从 R2 读取永久归档音频（启用 R2 后）
@@ -30,6 +30,7 @@ const MEM = new Map();   // 没配 KV 时的兜底任务表
 const RL_MEM = new Map(); // 限流计数器（内存为主，跨 isolate 可能轻微少计，保守安全）
 
 const LIMITS = { generate: 12, lyrics: 40, tts: 20 }; // 每 IP 每日上限（防止免费额度被刷）
+const METRIC_EVENTS = new Set(['generate', 'lyrics', 'tts', 'mv', 'play', 'download', 'share']); // /api/metrics 只认这几个事件名
 const ACE_TIMEOUT_MS = 240000; // ACE 排队 + 生成总时限
 const LYRIC_CACHE_TTL = 86400; // 写词结果缓存 24 小时，减少 Pollinations 429
 const TTS_CACHE_TTL = 86400; // 语音试听结果缓存 24 小时，同文本不再计费
@@ -225,16 +226,23 @@ async function archiveAudio(env, id, rawUrl, origin) {
 function proxyAllowed(env, target) {
   if (!target || target.protocol !== 'https:') return false;
   const h = target.hostname.toLowerCase();
-  const suffix = ['hf.space', 'suno.ai', 'sunoapi.org'];
-  if (env && env.SUNO_API_BASE) {
-    try { suffix.push(new URL(env.SUNO_API_BASE).hostname.toLowerCase()); } catch { /* ignore */ }
+  // 只放行本项目真正会用到的域：ACE Space 主机 + Suno 兼容 API 主机 + Suno 音频 CDN。
+  // 不再整体放行 *.hf.space / *.sunoapi.org，避免被当成任意翻墙代理。
+  const exact = new Set();
+  if (env && env.HF_TOKEN) {
+    try { exact.add(new URL(ACE_SPACE(env)).hostname.toLowerCase()); } catch { /* ignore */ }
   }
-  return suffix.some(s => h === s || h.endsWith('.' + s));
+  if (env && env.SUNO_API_BASE) {
+    try { exact.add(new URL(env.SUNO_API_BASE).hostname.toLowerCase()); } catch { /* ignore */ }
+  }
+  if (exact.has(h)) return true;
+  // Suno 生成结果的音频 CDN（cdn*.suno.ai / audiopipe.suno.ai 等）
+  return /(^|\.)suno\.ai$/.test(h);
 }
-function toProxyUrl(raw, origin) {
+function toProxyUrl(env, raw, origin) {
   if (!raw || !/^https:/i.test(raw)) return raw; // data: 音频直接用，无需代理
   try {
-    if (!proxyAllowed(null, new URL(raw))) return raw; // 未知域名不强行代理，避免 400
+    if (!proxyAllowed(env, new URL(raw))) return raw; // 未知域名不强行代理，避免 400
     return `${origin}/api/audio?u=${encodeURIComponent(raw)}`;
   } catch { return raw; }
 }
@@ -354,6 +362,79 @@ async function acePoll(env, task) {
   return null; // 流结束但还没有 complete，继续轮询
 }
 
+/* ---------- AI 写词：文本清洗 + SSE 流式转发 ---------- */
+function cleanLyricText(text) {
+  return String(text || '').replace(/^```[\w]*\s*/m, '').replace(/```$/m, '').trim();
+}
+function sseHeaders(extra = {}) {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-cache, no-transform',
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'X-Accel-Buffering': 'no',
+    'X-Request-Id': requestId,
+    ...extra
+  };
+}
+/** 非流式场景（缓存命中 / 上游不支持流式）也按同一套 SSE 协议回一帧 */
+function sseOnce(text, model, extra = {}) {
+  const payload = `event: done\ndata: ${JSON.stringify({ text, model })}\n\n`;
+  return new Response(payload, { headers: sseHeaders(extra) });
+}
+/** 把上游 OpenAI 风格的 SSE 转成前端约定的 {t:增量} + done 事件 */
+function sseLyrics(env, upstream, model, ck, extra = {}) {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  let buf = '', full = '';
+  const ts = new TransformStream({
+    transform(chunk, controller) {
+      buf += dec.decode(chunk, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        let j;
+        try { j = JSON.parse(payload); } catch { continue; }
+        const delta = j?.choices?.[0]?.delta?.content ?? j?.choices?.[0]?.message?.content ?? '';
+        if (delta) { full += delta; controller.enqueue(enc.encode(`data: ${JSON.stringify({ t: delta })}\n\n`)); }
+      }
+    },
+    async flush(controller) {
+      const clean = cleanLyricText(full);
+      if (clean && clean.length >= 20) {
+        if (env.TASKS_KV) {
+          try { await env.TASKS_KV.put(ck, JSON.stringify({ text: clean, model }), { expirationTtl: LYRIC_CACHE_TTL }); } catch { /* ignore */ }
+        }
+        controller.enqueue(enc.encode(`event: done\ndata: ${JSON.stringify({ text: clean, model })}\n\n`));
+      } else {
+        controller.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify({ error: '返回内容过短' })}\n\n`));
+      }
+    }
+  });
+  return new Response(upstream.body.pipeThrough(ts), { headers: sseHeaders(extra) });
+}
+
+/** 解析单段 Range：返回 {start,end} / 'invalid'(416) / null(忽略，按 200 全量返回) */
+function parseRange(header, total) {
+  if (!header || !total || total <= 0) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header).trim());
+  if (!m) return null; // 多段或写法非法：降级成全量 200，浏览器仍可播放
+  let start, end;
+  if (m[1] === '') {
+    const n = Number(m[2]);
+    if (!Number.isFinite(n) || n <= 0) return 'invalid';
+    start = Math.max(0, total - n); end = total - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] === '' ? total - 1 : Math.min(Number(m[2]), total - 1);
+  }
+  if (!Number.isFinite(start) || start >= total || start > end) return 'invalid';
+  return { start, end };
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
@@ -374,7 +455,7 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.10',
+        version: '1.11+20270101115716',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
@@ -420,24 +501,31 @@ export default {
     /* ---- AI 写词的代理：让浏览器不必直连第三方 ---- */
     if (url.pathname === '/api/lyrics' && request.method === 'POST') {
       if (!checkAuth(request, env)) return json({ error: '访问口令不对' }, 401);
-      const rl = await checkLimit(env, 'lyrics', clientIp(request));
-      if (!rl.ok) return json({ error: '今日 AI 写词次数已用完，明天再试或改用本地模板' }, 429, { 'X-RateLimit-Remaining': '0' });
       let body;
       try { body = await request.json(); } catch { return json({ error: '请求体需为 JSON' }, 400); }
       const prompt = body && body.prompt;
-      if (!prompt || typeof prompt !== 'string') return json({ error: '缺少 prompt' }, 400, { 'X-RateLimit-Remaining': String(rl.remaining) });
-      if (String(prompt).length > 4000) return json({ error: 'prompt 过长（最多 4000 字）' }, 400, { 'X-RateLimit-Remaining': String(rl.remaining) });
+      // 先校验再计次：无效请求不扣当日额度
+      if (!prompt || typeof prompt !== 'string') return json({ error: '缺少 prompt' }, 400);
+      if (String(prompt).length > 4000) return json({ error: 'prompt 过长（最多 4000 字）' }, 400);
+      const wantsStream = !!(body && body.stream) ||
+        (request.headers.get('Accept') || '').includes('text/event-stream');
       const ck = await lyricCacheKey(prompt);
+      // 缓存命中同样不计次数（同一句 prompt 反复问不该吃掉额度）
       if (env.TASKS_KV) {
         try {
           const hit = await env.TASKS_KV.get(ck);
           if (hit) {
             const d = JSON.parse(hit);
-            if (d && d.text) return json({ text: d.text, model: d.model || 'cache', cached: true }, 200,
-              { 'X-Cache': 'HIT', 'X-RateLimit-Remaining': String(rl.remaining) });
+            if (d && d.text) {
+              if (wantsStream) return sseOnce(d.text, d.model || 'cache', { 'X-Cache': 'HIT' });
+              return json({ text: d.text, model: d.model || 'cache', cached: true }, 200, { 'X-Cache': 'HIT' });
+            }
           }
         } catch { /* 缓存失败则继续正常请求 */ }
       }
+      const rl = await checkLimit(env, 'lyrics', clientIp(request));
+      if (!rl.ok) return json({ error: '今日 AI 写词次数已用完，明天再试或改用本地模板' }, 429, { 'X-RateLimit-Remaining': '0' });
+      const rlHeader = { 'X-RateLimit-Remaining': String(rl.remaining) };
       const models = env.POLLINATIONS_KEY
         ? ['openai/gpt-5.4-nano', 'tencent/hy4.1-flash']
         : ['openai', 'openai-fast'];
@@ -451,7 +539,7 @@ export default {
             : 'https://text.pollinations.ai/openai', {
             method: 'POST',
             headers,
-            body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }] })
+            body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], ...(wantsStream ? { stream: true } : {}) })
           });
           if (!r.ok) {
             const detail = (await r.text().catch(() => '')).slice(0, 200);
@@ -459,15 +547,20 @@ export default {
             if (r.status === 402 || r.status === 429) break; // 同一出口被限流，换模型也没用，快速返回
             continue;
           }
+          // 上游真的开始流式输出：边收边转发，首字延迟从 ~20s 降到 1–2s
+          const ctype = String(r.headers.get('content-type') || '').toLowerCase();
+          if (wantsStream && r.body && ctype.includes('text/event-stream')) {
+            return sseLyrics(env, r, model, ck, rlHeader);
+          }
           const d = await r.json().catch(() => null);
           const text = d?.choices?.[0]?.message?.content?.trim();
           if (text && text.length >= 20) {
-            const clean = text.replace(/^```[\w]*\s*/m, '').replace(/```$/m, '').trim();
+            const clean = cleanLyricText(text);
             if (env.TASKS_KV) {
               try { await env.TASKS_KV.put(ck, JSON.stringify({ text: clean, model }), { expirationTtl: LYRIC_CACHE_TTL }); } catch { /* ignore */ }
             }
-            return json({ text: clean, model }, 200,
-              { 'X-RateLimit-Remaining': String(rl.remaining) });
+            if (wantsStream) return sseOnce(clean, model, rlHeader);
+            return json({ text: clean, model }, 200, rlHeader);
           }
           lastErr = '返回内容过短';
         } catch (e) { lastErr = String(e && e.message || e); }
@@ -535,14 +628,15 @@ export default {
 
     if (url.pathname === '/api/generate' && request.method === 'POST') {
       if (!checkAuth(request, env)) return json({ error: '访问口令不对' }, 401);
-      const rl = await checkLimit(env, 'generate', clientIp(request));
-      if (!rl.ok) return json({ error: '今日出歌次数已用完，明天再来（写词和 MV 仍可正常使用）' }, 429, { 'X-RateLimit-Remaining': '0' });
       let body;
       try { body = await request.json(); } catch { return json({ error: '请求体需为 JSON' }, 400); }
-      if (!body?.prompt && !body?.lyrics) return json({ error: '缺少 prompt 或 lyrics' }, 400, { 'X-RateLimit-Remaining': String(rl.remaining) });
-      if (body?.lyrics && String(body.lyrics).length > 5000) return json({ error: 'lyrics 过长（最多 5000 字）' }, 400, { 'X-RateLimit-Remaining': String(rl.remaining) });
-      if (body?.prompt && String(body.prompt).length > 2000) return json({ error: 'prompt 过长（最多 2000 字）' }, 400, { 'X-RateLimit-Remaining': String(rl.remaining) });
-      if (body?.title && String(body.title).length > 100) return json({ error: 'title 过长（最多 100 字）' }, 400, { 'X-RateLimit-Remaining': String(rl.remaining) });
+      // 先校验入参再计次：参数不对不该扣掉当天出歌额度
+      if (!body?.prompt && !body?.lyrics) return json({ error: '缺少 prompt 或 lyrics' }, 400);
+      if (body?.lyrics && String(body.lyrics).length > 5000) return json({ error: 'lyrics 过长（最多 5000 字）' }, 400);
+      if (body?.prompt && String(body.prompt).length > 2000) return json({ error: 'prompt 过长（最多 2000 字）' }, 400);
+      if (body?.title && String(body.title).length > 100) return json({ error: 'title 过长（最多 100 字）' }, 400);
+      const rl = await checkLimit(env, 'generate', clientIp(request));
+      if (!rl.ok) return json({ error: '今日出歌次数已用完，明天再来（写词和 MV 仍可正常使用）' }, 429, { 'X-RateLimit-Remaining': '0' });
 
       const taskId = crypto.randomUUID();
       const h = { 'X-RateLimit-Remaining': String(rl.remaining) };
@@ -624,7 +718,7 @@ export default {
           }
           if (remoteUrl) {
             t.status = 'succeeded';
-            t.audioUrl = (await archiveAudio(env, id, remoteUrl, url.origin)) || toProxyUrl(remoteUrl, url.origin);
+            t.audioUrl = (await archiveAudio(env, id, remoteUrl, url.origin)) || toProxyUrl(env, remoteUrl, url.origin);
             await taskSet(env, id, t);
             return json(t);
           }
@@ -654,7 +748,7 @@ export default {
         const d = await r.json().catch(() => ({}));
         const item = d?.data?.response?.sunoData?.[0] || d?.data?.[0];
         const audioUrl = item?.audio_url || item?.audioUrl || item?.stream_url || d?.audioUrl;
-        if (audioUrl) { t.status = 'succeeded'; t.audioUrl = (await archiveAudio(env, id, audioUrl, url.origin)) || toProxyUrl(audioUrl, url.origin); await taskSet(env, id, t); return json(t); }
+        if (audioUrl) { t.status = 'succeeded'; t.audioUrl = (await archiveAudio(env, id, audioUrl, url.origin)) || toProxyUrl(env, audioUrl, url.origin); await taskSet(env, id, t); return json(t); }
         if (d?.data?.status === 'FAILED' || d?.status === 'FAILED') { t.status = 'failed'; t.error = '上游生成失败'; await taskSet(env, id, t); }
         if (d?.data?.status === 'SUCCESS' && !audioUrl) { t.status = 'failed'; t.error = '上游完成但未返回音频地址'; await taskSet(env, id, t); }
         return json(t);
@@ -679,41 +773,61 @@ export default {
 
     /* ---- 轻量埋点：前端上报使用数据，用于监控引擎可用性 ---- */
     if (url.pathname === '/api/metrics' && request.method === 'POST') {
-      try {
-        const d = await request.json().catch(() => ({}));
-        const entry = {
-          at: new Date().toISOString(),
-          event: String(d.event || '').slice(0, 40),
-          provider: String(d.provider || '').slice(0, 20),
-          ok: !!d.ok,
-          ms: Number(d.ms) || 0,
-          ip: clientIp(request).slice(0, 40)
-        };
-        if (env.TASKS_KV) {
-          try {
-            const day = new Date().toISOString().slice(0, 10);
-            const key = `metric:${day}:${entry.event}`;
-            const raw = await env.TASKS_KV.get(key);
-            const arr = raw ? JSON.parse(raw) : [];
-            arr.push(entry);
-            if (arr.length > 500) arr.splice(0, arr.length - 500);
-            await env.TASKS_KV.put(key, JSON.stringify(arr), { expirationTtl: 86400 });
-          } catch { /* ignore */ }
-        }
-        return json({ ok: true });
-      } catch { return json({ ok: false }, 400); }
+      // 公开端点：只收固定事件名、限 1KB 请求体、不落 IP，避免被当成 KV 写入器刷爆
+      const rawBody = await request.text().catch(() => '');
+      if (!rawBody || rawBody.length > 1024) return json({ ok: false, error: '请求体为空或过大' }, 400);
+      let d;
+      try { d = JSON.parse(rawBody); } catch { return json({ ok: false }, 400); }
+      const event = String(d && d.event || '');
+      if (!METRIC_EVENTS.has(event)) return json({ ok: false, error: '未知事件' }, 400);
+      const entry = {
+        at: new Date().toISOString(),
+        event,
+        provider: String(d.provider || '').slice(0, 20),
+        ok: !!d.ok,
+        ms: Math.max(0, Math.min(600000, Number(d.ms) || 0))
+      };
+      if (env.TASKS_KV) {
+        try {
+          const day = new Date().toISOString().slice(0, 10);
+          const key = `metric:${day}:${event}`;
+          const raw = await env.TASKS_KV.get(key);
+          const arr = raw ? JSON.parse(raw) : [];
+          arr.push(entry);
+          if (arr.length > 500) arr.splice(0, arr.length - 500);
+          await env.TASKS_KV.put(key, JSON.stringify(arr), { expirationTtl: 86400 });
+        } catch { /* ignore */ }
+      }
+      return json({ ok: true });
     }
 
     const mf = url.pathname.match(/^\/api\/file\/(audio\/[A-Za-z0-9_-]+\.(wav|mp3|ogg))$/);
     if (mf && request.method === 'GET' && env.AUDIO_BUCKET) {
-      const obj = await env.AUDIO_BUCKET.get(mf[1]);
-      if (!obj) return json({ error: '音频不存在' }, 404);
+      const key = mf[1];
+      // 先 head 拿总长度，再按 Range 只取需要的片段（Safari / iOS 拖动进度条必须 206）
+      let meta = null;
+      try { meta = await env.AUDIO_BUCKET.head(key); } catch { /* ignore */ }
+      const total = meta ? Number(meta.size) : null;
       const h = new Headers();
-      h.set('Content-Type', obj.httpMetadata?.contentType || 'audio/wav');
+      h.set('Content-Type', (meta && meta.httpMetadata?.contentType) || 'audio/wav');
       h.set('Cache-Control', 'public, max-age=31536000, immutable');
       h.set('Access-Control-Allow-Origin', '*');
       h.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
       h.set('Accept-Ranges', 'bytes');
+      const rg = parseRange(request.headers.get('Range'), total);
+      if (rg === 'invalid') {
+        h.set('Content-Range', `bytes */${total}`);
+        return new Response(null, { status: 416, headers: h });
+      }
+      if (rg) {
+        const obj = await env.AUDIO_BUCKET.get(key, { range: { offset: rg.start, length: rg.end - rg.start + 1 } });
+        if (!obj) return json({ error: '音频不存在' }, 404);
+        h.set('Content-Range', `bytes ${rg.start}-${rg.end}/${total}`);
+        h.set('Content-Length', String(rg.end - rg.start + 1));
+        return new Response(obj.body, { status: 206, headers: h });
+      }
+      const obj = await env.AUDIO_BUCKET.get(key);
+      if (!obj) return json({ error: '音频不存在' }, 404);
       if (obj.size) h.set('Content-Length', String(obj.size));
       return new Response(obj.body, { headers: h });
     }

@@ -2,11 +2,14 @@
    版本号取自注册时的 sw.js?v=__BUILD__，发布脚本自动替换，无需手改这里 */
 const BUILD = new URL(self.location.href).searchParams.get('v') || 'dev';
 const CACHE = 'song-studio-' + BUILD;
-const ASSETS = ['./', './index.html?v=' + BUILD, './app.js?v=' + BUILD, './vendor/ccapture.umd.min.js', './og.png'];
+// ccapture（114KB）不预缓存：只有点「导出 MP4」时才按需加载，不该占用首屏和缓存配额
+const ASSETS = ['./', './index.html?v=' + BUILD, './app.js?v=' + BUILD, './lib/song-utils.js?v=' + BUILD,
+  './manifest.json', './icons/icon-192.png', './og.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(
-    caches.open(CACHE).then(c => c.addAll(ASSETS).catch(() => {}))
+    // 逐个缓存：哪一个 404 都不至于整包预缓存失败
+    caches.open(CACHE).then(c => Promise.allSettled(ASSETS.map(u => c.add(u))))
       .then(() => self.skipWaiting())
   );
 });

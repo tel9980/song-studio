@@ -5,45 +5,10 @@
 
 import { describe, it, expect } from 'vitest';
 
-// 复制自 app.js 的纯函数（保持同步）
-function lyricWeight(text) {
-  let w = 0;
-  for (const ch of text) {
-    if (ch >= '\u4e00' && ch <= '\u9fff') w += 0.42;
-    else if (ch === '，' || ch === '。' || ch === '！' || ch === '？' || ch === '；' || ch === '：') w += 0.22;
-    else if (ch === ',' || ch === '.' || ch === '!' || ch === '?' || ch === '-') w += 0.18;
-    else if (ch === ' ' || ch === '\t') w += 0.05;
-    else w += 0.28;
-  }
-  return Math.max(2, w);
-}
-
-function lyricSignature(text) {
-  const lines = String(text || '').split('\n').map(s => s.trim()).filter(Boolean);
-  const tags = lines.filter(l => /^\[([^\]]+)\]$/.test(l)).map(l => l.replace(/^\[|[\]·].*$/g, ''));
-  return tags.join('|') + ':' + lines.filter(l => !/^\[([^\]]+)\]$/.test(l)).length;
-}
-
-function fmtClock(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
-}
-
-function srtTime(sec) {
-  const ms = Math.max(0, Math.round(sec * 1000));
-  const h = Math.floor(ms / 3600000), m = Math.floor(ms % 3600000 / 60000), s = Math.floor(ms % 60000 / 1000), r = ms % 1000;
-  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')},${String(r).padStart(3,'0')}`;
-}
-
-function esc(s) {
-  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
-function hash(s) {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return Math.abs(h);
-}
+// 直接测真实实现（lib/song-utils.js），不再在这里复制一份
+import { lyricWeight, lyricSignature, fmtClock, srtTime, esc, hash,
+  buildTimeline, parseTimestamp, parseSubtitleTimeline, mapSubtitleOverride,
+  isCorsSafeAudioUrl } from '../lib/song-utils.js';
 
 describe('lyricWeight', () => {
   it('中文权重高于英文', () => {
@@ -102,77 +67,6 @@ describe('hash', () => {
   it('不同输入不同输出', () => { expect(hash('hello')).not.toBe(hash('world')); });
   it('返回非负整数', () => { expect(hash('test')).toBeGreaterThanOrEqual(0); });
 });
-// ---- v1.10 新增：时间轴、字幕解析、CORS 音频判定 ----
-
-function buildTimeline(lines, total) {
-  if (!lines.length) return [];
-  const lead = Math.min(6, total * 0.06), tail = Math.min(5, total * 0.05);
-  const usable = Math.max(5, total - lead - tail);
-  const gap = lines.length > 1 ? Math.min(0.18, usable / (lines.length * 8)) : 0;
-  const weights = lines.map((l, i) => {
-    const w = lyricWeight(l.text);
-    const last = i === lines.length - 1 ? '' : String(l.text || '').trim().slice(-1);
-    return w + (/[，、；：,;:]$/.test(last) ? 0.35 : /[。！？.!?]$/.test(last) ? 0.75 : 0);
-  });
-  const sum = weights.reduce((a, b) => a + b, 0);
-  const speech = Math.max(1, usable - gap * (lines.length - 1));
-  let t = lead;
-  return lines.map((l, i) => {
-    const d = speech * weights[i] / sum;
-    const seg = Object.assign({}, l, { start: t, end: t + d });
-    t += d + gap; return seg;
-  });
-}
-
-function parseTimestamp(s) {
-  const m = String(s || '').trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
-  if (m) return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4].padEnd(3, '0')) / 1000;
-  const n = String(s || '').trim().match(/^(\d+):(\d{2})(?:[.,](\d{1,3}))?$/);
-  if (n) return Number(n[1]) * 60 + Number(n[2]) + Number((n[3] || '0').padEnd(3, '0')) / 1000;
-  return null;
-}
-
-function parseSubtitleTimeline(text, total) {
-  const raw = String(text || '').replace(/\r/g, '').trim();
-  if (!raw) return [];
-  const out = [];
-  if (raw.includes('-->')) {
-    for (const block of raw.split(/\n\s*\n/)) {
-      const ls = block.split('\n').map(x => x.trim()).filter(Boolean);
-      const ti = ls.findIndex(l => l.includes('-->'));
-      if (ti < 0) continue;
-      const [a, b] = ls[ti].split('-->').map(x => parseTimestamp((x || '').trim().split(/\s+/)[0]));
-      const body = ls.slice(ti + 1).join(' ').trim();
-      if (a != null && b != null && b > a && body) out.push({ text: body, start: a, end: b });
-    }
-  } else {
-    for (const line of raw.split('\n')) {
-      const m = line.trim().match(/^\[(\d+:\d{2}(?:[.,]\d{1,3})?)\](.*)$/);
-      if (!m) continue;
-      const a = parseTimestamp(m[1]);
-      if (a != null) out.push({ text: m[2].trim(), start: a, end: null });
-    }
-    for (let i = 0; i < out.length; i++) {
-      out[i].end = i + 1 < out.length ? out[i + 1].start : Math.max(out[i].start + 1, total);
-    }
-    out.filter(s => s.text && s.end > s.start);
-  }
-  return out.filter(s => s.end > s.start);
-}
-
-function isCorsSafeAudioUrl(url, base, locationOrigin) {
-  if (typeof url !== 'string' || !url) return false;
-  try {
-    const u = new URL(url, locationOrigin);
-    const b = new URL(base || locationOrigin, locationOrigin);
-    if (u.origin === locationOrigin) return true;
-    if (base && u.origin === b.origin) {
-      return u.pathname.startsWith('/api/audio') || u.pathname.startsWith('/api/file/audio/');
-    }
-    return false;
-  } catch { return false; }
-}
-
 describe('buildTimeline v1.10', () => {
   const lines = [{ text: '第一句，' }, { text: '第二句。' }, { text: '第三句' }];
   it('首尾留出前奏/尾奏，句间留呼吸间隙', () => {
@@ -228,5 +122,34 @@ describe('isCorsSafeAudioUrl', () => {
   it('第三方直链不安全', () => {
     expect(isCorsSafeAudioUrl('https://xxx.hf.space/audio.wav', api, origin)).toBe(false);
     expect(isCorsSafeAudioUrl(null, api, origin)).toBe(false);
+  });
+});
+
+describe('mapSubtitleOverride（v1.10 + 下标去重修复）', () => {
+  const tl = [{ text: '雨打在窗台' }, { text: '灯还亮着' }];
+  it('按字面命中字幕', () => {
+    const r = mapSubtitleOverride(tl, [{ text: '雨打在窗台上', start: 3, end: 6 }, { text: '灯还亮着', start: 7, end: 9 }], 30);
+    expect(r.used).toBe(2);
+    expect(r.ov[0]).toEqual({ start: 3, end: 6 });
+    expect(r.ov[1]).toEqual({ start: 7, end: 9 });
+  });
+  it('字面对不上时按顺序兜底', () => {
+    const r = mapSubtitleOverride(tl, [{ text: '完全无关的一句', start: 1, end: 2 }], 30);
+    expect(r.used).toBe(1);
+    expect(r.ov[0]).toEqual({ start: 1, end: 2 });
+  });
+  it('同一段字幕不会被两行歌词重复使用', () => {
+    const r = mapSubtitleOverride([{ text: '同一句' }, { text: '同一句' }], [{ text: '同一句', start: 1, end: 2 }], 30);
+    expect(r.used).toBe(1);
+    expect(r.ov[1]).toBeUndefined();
+  });
+  it('时间超出歌曲时长时钳到 total', () => {
+    const r = mapSubtitleOverride(tl, [{ text: '雨打在窗台', start: 28, end: 99 }], 30);
+    expect(r.ov[0].start).toBeLessThanOrEqual(29.8);
+    expect(r.ov[0].end).toBe(30);
+  });
+  it('空输入返回空结果', () => {
+    expect(mapSubtitleOverride([], [], 10)).toEqual({ ov: [], used: 0 });
+    expect(mapSubtitleOverride(null, null, 10)).toEqual({ ov: [], used: 0 });
   });
 });

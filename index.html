@@ -13,7 +13,12 @@
 <meta property="og:url" content="https://mc.1211.cc.cd/">
 <meta property="og:image" content="https://mc.1211.cc.cd/og.png">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎵</text></svg>">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="icon" type="image/png" sizes="512x512" href="icons/icon-512.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="一语成歌">
 <style>
 :root{
   --bg:#0b0d17; --bg2:#111426; --card:#171b31; --card2:#1d2240;
@@ -232,7 +237,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     <div class="card">
       <div class="section-title"><span class="dot"></span>2. 你的歌</div>
       <div class="status" id="statusBox">
-        <span class="led"></span><span id="statusText">正在检查音频引擎…</span>
+        <span class="led" aria-hidden="true"></span><span id="statusText" role="status" aria-live="polite">正在检查音频引擎…</span>
         <button class="btn btn-ghost" id="cancelAudio" hidden>取消</button>
       </div>
       <div class="field">
@@ -314,10 +319,10 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
       <span style="font-size:12px;color:var(--dim);font-weight:400">（逐字点亮 + 分镜脚本，免费，导出可直接进剪映 / 即梦AI）</span></div>
     <div class="mv-grid">
       <div>
-        <canvas id="mvCanvas" width="1280" height="720"></canvas>
+        <canvas id="mvCanvas" width="1280" height="720" role="img" aria-label="歌词 MV 预览画面：当前歌词、动效主题与进度的实时合成，导出视频时按此画面逐帧录制"></canvas>
         <div class="mvbtns">
           <label class="hints" style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--dim)">画幅
-            <select id="mvRatio" style="padding:7px 10px;font-size:12.5px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px">
+            <select id="mvRatio" aria-label="MV 画幅" style="padding:7px 10px;font-size:12.5px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px">
               <option value="16:9">16:9 横屏</option>
               <option value="9:16">9:16 竖屏（抖音/小红书）</option>
             </select>
@@ -326,7 +331,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
           <label class="btn btn-ghost" style="display:inline-flex;align-items:center;margin:0">📁 选本机音频
             <input id="mvFile" type="file" accept="audio/*" style="display:none"></label>
           <label class="hints" style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--dim)">动效
-            <select id="mvTheme" style="padding:7px 10px;font-size:12.5px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px">
+            <select id="mvTheme" aria-label="MV 动效主题" style="padding:7px 10px;font-size:12.5px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px">
               <option>星夜霓虹</option><option>暖阳胶片</option><option>深海静谧</option><option>国风墨韵</option><option>极简黑白</option>
             </select>
           </label>
@@ -342,13 +347,13 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
           <summary>⏱ 字幕时间轴对不齐？手动微调每句起止秒数</summary>
           <div class="tlpanel">
             <div class="hint" style="margin-top:0">按歌词字数 + 句末停顿自动分配时间（估算值）。可以边播边点「打点」、直接改秒数，或粘贴 SRT / LRC 一键对齐；字幕和 MV 会一起更新。</div>
-            <div id="tlEditor"></div>
+            <div id="tlEditor" role="group" aria-label="每句歌词的起止时间轴编辑器"></div>
             <div class="tlbar">
               <button class="btn btn-ghost" id="tlApply">✅ 应用时间轴</button>
               <button class="btn btn-ghost" id="tlReset">↻ 恢复自动</button>
             </div>
             <div class="tlbar" style="margin-top:8px">
-              <textarea id="tlText" rows="3" placeholder="粘贴 SRT（00:12,500 --> 00:15,200）或 LRC（[00:12.50]歌词），点「按字幕对齐」" style="flex:1;min-width:180px;padding:8px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px;font-size:12px"></textarea>
+              <textarea id="tlText" rows="3" aria-label="粘贴 SRT 或 LRC 字幕文本" placeholder="粘贴 SRT（00:12,500 --> 00:15,200）或 LRC（[00:12.50]歌词），点「按字幕对齐」" style="flex:1;min-width:180px;padding:8px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px;font-size:12px"></textarea>
               <button class="btn btn-ghost" id="tlImport">📥 按字幕对齐</button>
             </div>
           </div>
@@ -415,12 +420,12 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:40px}
     </p>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.10（AI 写词 + 免费出歌 + 歌词语音试听 + 歌词 MV）</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.11（AI 写词 + 免费出歌 + 歌词语音试听 + 歌词 MV）</footer>
 </div>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="vendor/ccapture.umd.min.js"></script>
-<script src="app.js?v=20270101113209"></script>
-<script>if('serviceWorker' in navigator && /^https?:/.test(location.protocol)) navigator.serviceWorker.register('./sw.js?v=20270101113209').catch(()=>{});</script>
+<script src="lib/song-utils.js?v=20270101115716"></script>
+<script src="app.js?v=20270101115716"></script>
+<!-- vendor/ccapture.umd.min.js 改为点「导出 MP4」时按需加载（见 app.js loadCcapture），首屏不再下载 114KB -->
 </body>
 </html>

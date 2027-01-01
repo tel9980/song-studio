@@ -1,0 +1,56 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests (worker + frontend)
+        run: npm test
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Inject build version
+        run: |
+          VERSION=$(date -u +%Y%m%d%H%M%S)
+          echo "BUILD_VERSION=$VERSION" >> $GITHUB_ENV
+          BUILD_VERSION="$VERSION" bash scripts/build.sh
+
+      - name: Deploy Worker
+        run: npx --yes wrangler deploy --config worker/wrangler.toml
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+
+      - name: Summary
+        run: |
+          echo "✅ 部署完成 · 版本: ${BUILD_VERSION}"
+          echo "Worker: https://song-studio-api.tel9980-fb9.workers.dev"

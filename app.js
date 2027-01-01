@@ -1,6 +1,22 @@
-/* 一语成歌 · 前端逻辑 v1.10（CCapture MP4 + MV 动效模板 + 时间轴对齐） */
+/* 一语成歌 · 前端逻辑 v1.11（流式写词 + 任务续跑 + 按需加载 CCapture + MV 动效模板 + 时间轴对齐） */
 (function () {
   'use strict';
+
+  // 本脚本的 ?v= 构建戳（发布脚本只改 index.html 一处），Service Worker 也注册到同一版本
+  const SCRIPT_V = (() => {
+    const s = (document.currentScript && document.currentScript.src) || '';
+    const m = s.match(/[?&]v=([^&#]+)/);
+    return m ? m[1] : '';
+  })();
+  function registerSw() {
+    if (!('serviceWorker' in navigator) || !/^https?:/.test(location.protocol)) return;
+    navigator.serviceWorker.register('./sw.js' + (SCRIPT_V ? '?v=' + SCRIPT_V : '')).catch(() => {});
+  }
+
+  // 纯工具函数统一放在 lib/song-utils.js（测试也测同一份，不再各写一套）
+  const U = window.SongUtils || {};
+  const { esc, hash, pick, shuffle, fmtClock, srtTime, parseLyrics, buildTimeline,
+    parseSubtitleTimeline, mapSubtitleOverride, lyricSignature } = U;
 
   const STYLES = ['华语流行', '民谣', 'R&B', '说唱', '电子舞曲', '摇滚', '古风', '爵士', 'Lo-fi', 'City Pop', '抒情慢歌', '国风'];
   const PRESETS = [
@@ -28,16 +44,7 @@
 
   // 只有同源 Worker 代理出来的音频带 CORS 头，可以安全启用 crossOrigin 以捕获音轨
   function isCorsSafeAudioUrl(url, base) {
-    if (typeof url !== 'string' || !url) return false;
-    try {
-      const u = new URL(url, location.href);
-      const b = new URL(base || API_BASE || location.origin, location.href);
-      if (u.origin === location.origin) return true;
-      if (base && u.origin === b.origin) {
-        return u.pathname.startsWith('/api/audio') || u.pathname.startsWith('/api/file/audio/');
-      }
-      return false;
-    } catch { return false; }
+    return U.isCorsSafeAudioUrl(url, base || API_BASE, location.href);
   }
 
   function setMvCrossOrigin(el, url) {
@@ -101,8 +108,6 @@
     if (d.mvStyle && [...$('mvStyle').options].some(o => o.value === d.mvStyle)) $('mvStyle').value = d.mvStyle;
     if ($('mvRatio') && ['16:9', '9:16'].includes(d.mvRatio)) $('mvRatio').value = d.mvRatio;
   }
-  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
-
   function toast(msg, action) {
     const t = $('toast');
     t.innerHTML = esc(msg) + (action ? ` <span class="act" id="toastAct">${esc(action.label)}</span>` : '');
@@ -114,13 +119,6 @@
       const a = $('toastAct');
       if (a) a.onclick = () => { t.classList.remove('show'); try { action.fn(); } catch (e) {} };
     }
-  }
-  function pick(arr, seed) { return arr[seed % arr.length]; }
-  function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return Math.abs(h); }
-  function shuffle(arr, seed) {
-    const a = arr.slice(); let s = seed || 1;
-    for (let i = a.length - 1; i > 0; i--) { s = (s * 1103515245 + 12345) & 0x7fffffff; const j = s % (i + 1); [a[i], a[j]] = [a[j], a[i]]; }
-    return a;
   }
   function copy(text, ok) {
     if (!text) return toast('还没有内容可复制');
@@ -307,13 +305,7 @@
     // 歌词可以直接改：改完 MV 时间轴跟着变
     // 只在段落结构（行数 / 段落标签）变化时才清空分镜，局部改字不动分镜
     let lyricsTimer = 0;
-    let lastLyricSig = lyricSignature($('lyrics').value);
-    function lyricSignature(text) {
-      // 只看段落标签 + 非空行数，忽略标点、空格变化
-      const lines = String(text || '').split('\n').map(s => s.trim()).filter(Boolean);
-      const tags = lines.filter(l => /^\[([^\]]+)\]$/.test(l)).map(l => l.replace(/^\[|[\]·].*$/g, ''));
-      return tags.join('|') + ':' + lines.filter(l => !/^\[([^\]]+)\]$/.test(l)).length;
-    }
+    let lastLyricSig = lyricSignature($('lyrics').value); // lyricSignature 来自 lib/song-utils.js
     $('lyrics').addEventListener('input', () => {
       clearTimeout(lyricsTimer);
       lyricsTimer = setTimeout(() => {
@@ -406,16 +398,48 @@
     return fetch(url, Object.assign({ signal: ctrl.signal }, opts)).finally(() => clearTimeout(timer));
   }
 
-  async function askAI(userPrompt) {
+  // 读 /api/lyrics 的 SSE 流：边收边把当前全文交给 onDelta，最后返回完整歌词
+  async function readSseLyrics(res, onDelta) {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '', full = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const block = buf.slice(0, i); buf = buf.slice(i + 2);
+        let ev = 'message', data = '';
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event: ')) ev = line.slice(7).trim();
+          else if (line.startsWith('data: ')) data += line.slice(6);
+        }
+        if (!data) continue;
+        let d; try { d = JSON.parse(data); } catch { continue; }
+        if (ev === 'error') throw new Error(d.error || 'AI 写词失败');
+        if (ev === 'done') { full = d.text || full; if (onDelta) onDelta(full, true); }
+        else if (d.t) { full += d.t; if (onDelta) onDelta(full, false); }
+      }
+    }
+    return full.trim();
+  }
+
+  async function askAI(userPrompt, onDelta) {
     if (Date.now() < aiDownUntil) throw new Error('AI 暂时被限流');
     let lastErr;
     // 先走自家同域代理，网络环境不对的浏览器也能用
     if (API_BASE) {
       try {
         const res = await fetchTimed(API_BASE + '/api/lyrics', {
-          method: 'POST', headers: apiHeaders(),
-          body: JSON.stringify({ prompt: userPrompt })
-        }, 20000);
+          method: 'POST', headers: Object.assign({ Accept: 'text/event-stream' }, apiHeaders()),
+          body: JSON.stringify({ prompt: userPrompt, stream: true })
+        }, 45000);
+        const ctype = String(res.headers.get('content-type') || '');
+        if (res.ok && ctype.includes('text/event-stream') && res.body) {
+          const text = await readSseLyrics(res, onDelta);
+          if (text.length >= 20) { aiFailStreak = 0; return text; }
+        }
         const d = await res.json().catch(() => null);
         const text = (d && d.text || '').trim();
         if (res.ok && text.length >= 20) { aiFailStreak = 0; return text; }
@@ -443,8 +467,8 @@
     throw lastErr || new Error('AI 不可用');
   }
 
-  async function aiLyrics(title, idea, styles, mood, voice, length) {
-    const text = await askAI(buildLyricPrompt(title, idea, styles, mood, voice, length));
+  async function aiLyrics(title, idea, styles, mood, voice, length, onDelta) {
+    const text = await askAI(buildLyricPrompt(title, idea, styles, mood, voice, length), onDelta);
     if (text.length < 60) throw new Error('返回内容过短');
     return text;
   }
@@ -554,7 +578,11 @@
     if ($('lyricMode').value === 'ai') {
       $('statusText').textContent = 'AI 正在写词，大约十几秒…';
       try {
-        lyrics = await aiLyrics(title, idea, styles, mood, voice, length);
+        lyrics = await aiLyrics(title, idea, styles, mood, voice, length, (text, done) => {
+          // 流式：边生成边填进歌词框，首字 1–2 秒就能看到
+          $('lyrics').value = text;
+          if (!done) $('statusText').textContent = `AI 正在写词… 已收到 ${text.length} 字`;
+        });
         source = 'ai';
       } catch (e) {
         lyrics = buildLyrics(idea, title, styles.join(' / '), mood, voice, seed, length);
@@ -619,6 +647,70 @@
     }
   }
 
+  /* ---------- 出歌任务：轮询 + 断线续上 ----------
+   * 出歌要 10–40 秒，用户切走/刷新页面很常见。taskId 落 localStorage，
+   * 下次打开如果任务还没过期就接着等结果，不用重新扣一次额度。 */
+  const LAST_TASK_KEY = 'ss:lastTask';
+  function lastTaskSave(taskId, songId) {
+    try { localStorage.setItem(LAST_TASK_KEY, JSON.stringify({ taskId, songId, at: Date.now() })); } catch { /* ignore */ }
+  }
+  function lastTaskLoad() {
+    try {
+      const d = JSON.parse(localStorage.getItem(LAST_TASK_KEY) || 'null');
+      if (!d || !d.taskId) return null;
+      if (Date.now() - (Number(d.at) || 0) > 20 * 60 * 1000) { lastTaskClear(); return null; }
+      return d;
+    } catch { return null; }
+  }
+  function lastTaskClear() {
+    try { localStorage.removeItem(LAST_TASK_KEY); } catch { /* ignore */ }
+  }
+  /** 轮询任务直到成功，返回音频地址；失败/取消抛错，超时返回 null */
+  async function pollTask(taskId, signal, onTick) {
+    for (let i = 0; i < 90; i++) {
+      await sleepAbort(3000, signal);
+      const q = await fetch(`${API_BASE}/api/task/${encodeURIComponent(taskId)}`, { signal });
+      const j = await q.json().catch(() => ({}));
+      if (j.status === 'succeeded' && (j.audioUrl || j.url)) return j.audioUrl || j.url;
+      if (j.status === 'cancelled') throw Object.assign(new Error('已取消'), { name: 'AbortError' });
+      if (j.status === 'failed') throw new Error(j.error || '引擎返回失败');
+      if (onTick) onTick(j.status);
+    }
+    return null;
+  }
+  async function resumeLastTask() {
+    const pend = lastTaskLoad();
+    if (!pend || !API_BASE) return;
+    const song = state.songs.find(s => s.id === pend.songId) || state.current;
+    if (!song || song.audioUrl) { lastTaskClear(); return; }
+    if (!state.current) loadSong(song, true);
+    const ctl = new AbortController();
+    engineCtl = ctl;
+    $('statusText').textContent = '上次的出歌还在跑，接着等结果…';
+    try {
+      const url = await pollTask(pend.taskId, ctl.signal, st => {
+        $('statusText').textContent = `上次的出歌还在跑…（${st === 'queued' ? '排队中' : '生成中'}）`;
+      });
+      if (!url) throw new Error('还没拿到音频');
+      song.audioUrl = url;
+      if (state.current && state.current.id === song.id) {
+        setMvCrossOrigin($('audio'), url);
+        $('audio').src = url;
+        $('player').classList.add('show');
+        syncNextSteps();
+      }
+      saveSongs(); lastTaskClear();
+      $('statusText').textContent = '上次的出歌完成了 · 可以直接试听';
+      toast('上次的出歌完成 🎧');
+    } catch (e) {
+      lastTaskClear();
+      if (e && e.name === 'AbortError') $('statusText').textContent = '已停止等待上次的出歌';
+      else $('statusText').textContent = '上次的出歌没等到结果 · 可以再点一次「出歌」';
+    } finally {
+      if (engineCtl === ctl) engineCtl = null;
+    }
+  }
+
   async function callEngine(song) {
     engineCtl = new AbortController();
     const signal = engineCtl.signal;
@@ -647,18 +739,14 @@
       let url = data.audioUrl || data.url;
       if (!url && data.taskId) {
         state.lastTaskId = data.taskId;
+        lastTaskSave(data.taskId, song.id);
         polling = true;
-        for (let i = 0; i < 90; i++) {
-          await sleepAbort(3000, signal);
-          const q = await fetch(`${API_BASE}/api/task/${encodeURIComponent(data.taskId)}`, { signal });
-          const j = await q.json().catch(() => ({}));
-          if (j.status === 'succeeded' && (j.audioUrl || j.url)) { url = j.audioUrl || j.url; break; }
-          if (j.status === 'cancelled') throw Object.assign(new Error('已取消'), { name: 'AbortError' });
-          if (j.status === 'failed') throw new Error(j.error || '引擎返回失败');
-          $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（${j.status === 'queued' ? '排队中' : '生成中'}，免费引擎通常 10–40 秒）`;
-        }
+        url = await pollTask(data.taskId, signal, st => {
+          $('statusText').textContent = `正在出歌，已等 ${Math.round((Date.now() - t0) / 1000)} 秒…（${st === 'queued' ? '排队中' : '生成中'}，免费引擎通常 10–40 秒）`;
+        });
       }
       if (!url) throw new Error('还没拿到音频，请稍后再试');
+      lastTaskClear();
       const au = $('audio');
       setMvCrossOrigin(au, url);
       au.src = url;
@@ -856,106 +944,9 @@
 
   const mv = { lines: [], timeline: [], story: [], duration: 150, playing: false, simStart: 0, raf: 0 };
 
-  function parseLyrics(text) {
-    const out = []; let section = '';
-    for (const raw of String(text || '').split('\n')) {
-      const line = raw.trim(); if (!line) continue;
-      const m = line.match(/^\[([^\]]+)\]$/);
-      if (m) { section = m[1].split('·')[0].trim(); continue; }
-      if (/^[（(].*[）)]$/.test(line)) continue;
-      out.push({ section, text: line });
-    }
-    return out;
-  }
-
-  function lyricWeight(text) {
-    // 中文一个字约 0.4 秒，标点 0.2 秒，英文单词按 0.3 秒/字
-    let w = 0;
-    for (const ch of text) {
-      if (ch >= '\u4e00' && ch <= '\u9fff') w += 0.42;       // 中文
-      else if (ch === '，' || ch === '。' || ch === '！' || ch === '？' || ch === '；' || ch === '：') w += 0.22; // 中文标点
-      else if (ch === ',' || ch === '.' || ch === '!' || ch === '?' || ch === '-') w += 0.18;               // 英文标点
-      else if (ch === ' ' || ch === '\t') w += 0.05;         // 空格
-      else w += 0.28;                                        // 英文/数字/符号
-    }
-    return Math.max(2, w);
-  }
-  function buildTimeline(lines, total) {
-    if (!lines.length) return [];
-    const lead = Math.min(6, total * 0.06), tail = Math.min(5, total * 0.05);
-    const usable = Math.max(5, total - lead - tail);
-    // 段间留 0.18 秒呼吸间隙，句末标点再补一点停顿，唱起来不挤
-    const gap = lines.length > 1 ? Math.min(0.18, usable / (lines.length * 8)) : 0;
-    const weights = lines.map((l, i) => {
-      const w = lyricWeight(l.text);
-      const last = i === lines.length - 1 ? '' : String(l.text || '').trim().slice(-1);
-      return w + (/[，、；：,;:]$/.test(last) ? 0.35 : /[。！？.!?]$/.test(last) ? 0.75 : 0);
-    });
-    const sum = weights.reduce((a, b) => a + b, 0);
-    const speech = Math.max(1, usable - gap * (lines.length - 1));
-    let t = lead;
-    return lines.map((l, i) => {
-      const d = speech * weights[i] / sum;
-      const seg = Object.assign({}, l, { start: t, end: t + d });
-      t += d + gap; return seg;
-    });
-  }
-
-  // 从 SRT / LRC 文本解析时间轴，支持手动粘贴导入或与自动推算对比
-  function parseTimestamp(s) {
-    const m = String(s || '').trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
-    if (m) return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4].padEnd(3, '0')) / 1000;
-    const n = String(s || '').trim().match(/^(\d+):(\d{2})(?:[.,](\d{1,3}))?$/);
-    if (n) return Number(n[1]) * 60 + Number(n[2]) + Number((n[3] || '0').padEnd(3, '0')) / 1000;
-    return null;
-  }
-  function parseSubtitleTimeline(text, total) {
-    const raw = String(text || '').replace(/\r/g, '').trim();
-    if (!raw) return [];
-    const out = [];
-    if (raw.includes('-->')) {
-      for (const block of raw.split(/\n\s*\n/)) {
-        const ls = block.split('\n').map(x => x.trim()).filter(Boolean);
-        const ti = ls.findIndex(l => l.includes('-->'));
-        if (ti < 0) continue;
-        const [a, b] = ls[ti].split('-->').map(x => parseTimestamp((x || '').trim().split(/\s+/)[0]));
-        const body = ls.slice(ti + 1).join(' ').trim();
-        if (a != null && b != null && b > a && body) out.push({ text: body, start: a, end: b });
-      }
-    } else {
-      for (const line of raw.split('\n')) {
-        const m = line.trim().match(/^\[(\d+:\d{2}(?:[.,]\d{1,3})?)\](.*)$/);
-        if (!m) continue;
-        const a = parseTimestamp(m[1]);
-        if (a != null) out.push({ text: m[2].trim(), start: a, end: null });
-      }
-      for (let i = 0; i < out.length; i++) {
-        out[i].end = i + 1 < out.length ? out[i + 1].start : Math.max(out[i].start + 1, total);
-      }
-      out.filter(s => s.text && s.end > s.start);
-    }
-    return out.filter(s => s.end > s.start);
-  }
   function applySubtitleTimeline(parsed, total) {
-    if (!parsed || !parsed.length || !mv.timeline.length) return 0;
-    const src = mv.timeline;
-    // 行文本顺序匹配：歌词行含字幕文本或字幕含歌词行，其次按顺序对应
-    const ov = [];
-    let used = 0;
-    src.forEach((seg, i) => {
-      const key = String(seg.text || '').replace(/[\s，。！？、,.!?]/g, '').slice(0, 6);
-      let hit = -1;
-      if (key) hit = parsed.findIndex((p, j) => !ov[j] && p.text && p.text.replace(/[\s，。！？、,.!?]/g, '').includes(key));
-      if (hit < 0 && i < parsed.length && !ov[i]) hit = i;
-      if (hit >= 0) {
-        const p = parsed[hit];
-        ov[i] = {
-          start: Math.max(0, Math.min(total - 0.2, p.start)),
-          end: Math.max(p.start + 0.2, Math.min(total, p.end))
-        };
-        used++;
-      }
-    });
+    // 匹配逻辑在 lib/song-utils.js 的 mapSubtitleOverride（纯函数，有单测）
+    const { ov, used } = mapSubtitleOverride(mv.timeline, parsed, total);
     if (!used) return 0;
     if (state.current) { state.current.tlOverride = ov; saveSongs(); }
     mvRefreshTimeline();
@@ -1040,17 +1031,6 @@
     drawMv(t);
     if (t >= mvDuration() - 0.02 || (useAudio && a.ended)) { mv.playing = false; return; }
     mv.raf = requestAnimationFrame(mvLoop);
-  }
-
-  function fmtClock(sec) {
-    const s = Math.max(0, Math.floor(sec));
-    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
-  }
-
-  function srtTime(sec) {
-    const ms = Math.max(0, Math.round(sec * 1000));
-    const h = Math.floor(ms / 3600000), m = Math.floor(ms % 3600000 / 60000), s = Math.floor(ms % 60000 / 1000), r = ms % 1000;
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(r).padStart(3, '0')}`;
   }
 
   // 背景与字符宽度缓存：30fps 录制时避免每帧重建渐变和 measureText
@@ -1351,11 +1331,30 @@
   }
 
   // CCapture 方案：按固定帧率逐帧离线渲染，直出 MP4（含音轨），不依赖实时播放
+  // 这个库 ~120KB，只有真点「导出」时才加载，不拖慢首屏
+  let ccLoadPromise = null;
+  function loadCcapture() {
+    if (window.CCapture && window.CCapture.FrameWrap) return Promise.resolve(window.CCapture);
+    if (ccLoadPromise) return ccLoadPromise;
+    ccLoadPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'vendor/ccapture.umd.min.js';
+      s.async = true;
+      s.onload = () => (window.CCapture && window.CCapture.FrameWrap)
+        ? resolve(window.CCapture)
+        : reject(new Error('CCapture 模块未就绪'));
+      s.onerror = () => reject(new Error('CCapture 加载失败'));
+      document.head.appendChild(s);
+    }).catch(e => { ccLoadPromise = null; throw e; });
+    return ccLoadPromise;
+  }
+
   async function recordMvCcapture(canvas, total) {
-    const CC = window.CCapture;
+    const CC = await loadCcapture();
     const fps = 30;
     const frameLimit = Math.max(1, Math.ceil(total * fps));
-    const audioBuf = await mvAudioBuffer(total);
+    let audioBuf = await mvAudioBuffer(total);
+    const hasAudio = !!audioBuf;
     const capturer = new CC.FrameWrap({
       format: 'mp4', framerate: fps, frameLimit, quality: 90,
       name: ($('songTitle').value || 'song').replace(/[\\/:*?"<>|]/g, '_') + '_MV',
@@ -1364,20 +1363,26 @@
     mv.recCancelled = false;
     capturer.on('frame', n => mvRecProgress(n / fps, total, n / frameLimit));
     capturer.on('error', e => { console.error(e); mv.recCancelled = true; toast('编码出错：' + String(e.message || e)); });
-    await capturer.start();
+    let blob = null;
     try {
-      for (let i = 0; i < frameLimit && capturer.capturing && !mv.recCancelled; i++) {
-        if (i % 4 === 0) await new Promise(r => setTimeout(r, 0)); // 让 UI 刷新进度
-        drawMv(i / fps);
-        await capturer.capture(canvas);
+      await capturer.start();
+      try {
+        for (let i = 0; i < frameLimit && capturer.capturing && !mv.recCancelled; i++) {
+          if (i % 4 === 0) await new Promise(r => setTimeout(r, 0)); // 让 UI 刷新进度
+          drawMv(i / fps);
+          await capturer.capture(canvas);
+        }
+      } finally {
+        await capturer.stop();
       }
+      blob = await capturer.save(() => {}); // 自己接管下载，避免重名文件
     } finally {
-      await capturer.stop();
+      // 录完立刻释放：一整首的 PCM 是内存大头（1 分钟立体声 44.1k 约 21MB）
+      audioBuf = null;
+      try { await capturer.dispose(); } catch { /* ignore */ }
     }
-    const blob = await capturer.save(() => {}); // 自己接管下载，避免重名文件
-    await capturer.dispose();
     if (mv.recCancelled) return toast('已停止录制（已生成前面的片段）');
-    if (blob && blob.size) mvDownloadBlob(blob, 'mp4', !!audioBuf);
+    if (blob && blob.size) mvDownloadBlob(blob, 'mp4', hasAudio);
     else toast('编码结果为空，请改用下载字幕 + 剪映');
   }
 
@@ -1385,8 +1390,11 @@
     mvRefreshTimeline();
     if (!mv.lines.length) return toast('先写好歌词再录制 🎬');
     const canvas = $('mvCanvas');
-    const CC = window.CCapture;
-    const useCC = !!(CC && CC.FrameWrap && typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined');
+    // 先不管 CCapture 有没有下载完：浏览器支持 WebCodecs 就现下，下载失败自动降级到 WebM
+    let useCC = typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
+    if (useCC) {
+      try { await loadCcapture(); } catch { useCC = false; }
+    }
     $('mvRec').disabled = true; $('mvRec').textContent = '录制中…';
     $('mvRecCancel').hidden = false; $('mvRecProgress').hidden = false;
     mvRecProgress(0, mv.duration, 0);
@@ -1604,7 +1612,8 @@
     });
 
     // 优先 WebCodecs 直出 MP4，老浏览器降级 MediaRecorder WebM
-    const canCC = !!(window.CCapture && window.CCapture.FrameWrap && typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined');
+    // 只判断浏览器能力；CCapture 本身点导出时才按需下载
+    const canCC = typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
     const canRec = canCC || !!(window.MediaRecorder && HTMLCanvasElement.prototype.captureStream &&
       ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].some(t => MediaRecorder.isTypeSupported(t)));
     if (canCC) $('mvRec').textContent = '⏺ 导出 MP4';
@@ -1615,4 +1624,6 @@
   }
 
   init();
+  resumeLastTask();
+  registerSw();
 })();

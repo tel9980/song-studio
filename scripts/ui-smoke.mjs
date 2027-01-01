@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 // 一语成歌 · 无头浏览器 UI 冒烟（不消耗 HF 出歌额度）
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
 const require = createRequire(import.meta.url);
+// 版本号单一来源：package.json（1.10.0 → v1.10）
+const SITE_VERSION = 'v' + JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  .version.split('.').slice(0, 2).join('.');
 const PW = process.env.PLAYWRIGHT_CORE || '/workspace/cf-md-notes/node_modules/playwright-core';
 const { chromium } = require(PW);
 const CHROME = process.env.CHROME_PATH || '/root/.cache/ms-playwright/chromium_headless_shell-1148/chrome-linux/headless_shell';
@@ -24,7 +28,7 @@ try {
   await page.goto(SITE + '/?_ui=' + Date.now(), { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.waitForTimeout(1500);
   const html = await page.content();
-  ok('页面为 v1.7', html.includes('v1.7'));
+  ok(`页面为 ${SITE_VERSION}`, html.includes(SITE_VERSION));
   const badge = await page.textContent('#modeBadge').catch(() => '');
   ok('首屏引擎徽标就绪', /免费出歌已就绪|已就绪/.test(badge || ''), badge);
   ok('分享与画幅控件存在', await page.locator('#mvRatio').count() === 1 && await page.locator('[data-go="shareCard"]').count() === 1);
