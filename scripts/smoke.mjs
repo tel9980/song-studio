@@ -51,7 +51,7 @@ async function main() {
 
   const site = await fetch(SITE + '/');
   const html = await site.text();
-  ok('站点可访问且为 v1.8', site.status === 200 && html.includes('v1.8'), 'HTTP ' + site.status);
+  ok('站点可访问且为 v1.9', site.status === 200 && html.includes('v1.9'), 'HTTP ' + site.status);
 
   // 写词带 Key 调用 gen.pollinations.ai（使用全新 prompt 避开 KV 缓存）
   const freshPrompt = 'pollinations-key-check-' + Date.now() + ': 写一句关于清晨的歌词';
@@ -70,6 +70,32 @@ async function main() {
   const ttsBuf = Buffer.from(await tts.arrayBuffer());
   ok('TTS 语音试听返回 MP3', tts.ok && /audio\//i.test(tts.headers.get('content-type') || '') && ttsBuf.length > 1000,
     'HTTP ' + tts.status + ' ' + tts.headers.get('content-type') + ' ' + ttsBuf.length + 'B');
+  ok('TTS 响应带 X-Request-Id', !!tts.headers.get('x-request-id'), 'HTTP ' + tts.status);
+
+  // TTS 缓存：同一 text+voice 第二次应命中 KV（不计次数、不调上游）
+  const tts2 = await fetch(BASE + '/api/tts', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Hello world，这是一段语音试听。', voice: 'nova' })
+  });
+  ok('TTS 同文本命中缓存', tts2.headers.get('x-cache') === 'HIT', 'HTTP ' + tts2.status + ' ' + tts2.headers.get('x-cache'));
+
+  // TTS 入参校验
+  const ttsNoText = await fetch(BASE + '/api/tts', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+  });
+  ok('TTS 缺 text 返回 400', ttsNoText.status === 400, 'HTTP ' + ttsNoText.status);
+  const ttsLong = await fetch(BASE + '/api/tts', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: { text: 'x'.repeat(2001), voice: 'nova' }
+  });
+  ok('TTS 文本超长返回 400', ttsLong.status === 400, 'HTTP ' + ttsLong.status);
+
+  // 写词入参校验 + X-Request-Id
+  const lyNoPrompt = await fetch(BASE + '/api/lyrics', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+  });
+  ok('写词缺 prompt 返回 400', lyNoPrompt.status === 400, 'HTTP ' + lyNoPrompt.status);
+  ok('写词响应带 X-Request-Id', !!lyNoPrompt.headers.get('x-request-id'), 'HTTP ' + lyNoPrompt.status);
 
   // 写词缓存：同一 prompt 两次请求，第二次应命中 KV（上游限流时跳过，不算失败）
   const lp = 'smoke-cache-check-20270101: 写一句关于雨夜的歌词';

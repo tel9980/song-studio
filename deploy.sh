@@ -22,7 +22,7 @@ node "$WRANGLER" deploy --config "$ROOT/worker/wrangler.toml" --name song-studio
 # 只暂存本项目文件，避免把工作区里其它项目的改动带进发布提交
 git add index.html app.js sw.js worker/index.js worker/wrangler.toml README.md deploy.sh scripts/
 if ! git diff --cached --quiet; then
-  git commit -m "chore: release v1.8 ($BUILD)"
+  git commit -m "chore: release v1.9 ($BUILD)"
 fi
 git push origin HEAD
 SHA="$(git rev-parse --short HEAD)"

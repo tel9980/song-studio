@@ -14,10 +14,12 @@
 
 **v1.8（Pollinations 密钥版）**：Worker Secret 新增 `POLLINATIONS_KEY`（`sk_` 服务端密钥，仅存 Worker），`/api/lyrics` 改走 `https://gen.pollinations.ai/v1/chat/completions` 带密钥调用，绕开匿名档「每网络每天 30 次」的 402 限额（未配密钥时自动回退旧免费端点与本地模板）；新增 `POST /api/tts` + 页面「🗣 语音试听」，用 `openai/tts-1` 朗读歌词（6 种音色，朗读而非演唱），key 不进前端。
 
+**v1.9（限流/重试/缓存修复版）**：修掉限流计数器 KV TTL（原 90 秒，导致「每日限额」实际每 90 秒重置），改为覆盖整个自然天；TTS 拆出独立日限额（20 次/天，不再与写词抢额度）并按 text+voice+model 缓存到 KV（同文本 24 小时内不再计费、不再调上游）；任务记录 TTL 从 1 小时提到 2 小时（长任务不再 404）；写词/TTS 对 5xx 与网络抖动加 1 次退避重试（402/429 仍快速失败）；所有 JSON 响应带 `X-Request-Id`，前端 TTS 报错时会附上请求号，方便对 Cloudflare 日志。
+
 ## 当前状态
 
 - **当前可用（纯前端）**：免费 AI 写词 + 本地模板兜底 + 歌名/曲风提示词 + 作品本地保存与导出，无需任何 Key。
-- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `HF_TOKEN`（免费 ACE-Step 引擎，已配好）或 `SUNO_API_KEY` / `LYRIA_API_KEY` 后自动一键出歌。
+- **音频 Worker 已部署**：`https://song-studio-api.tel9980-fb9.workers.dev`，实现 `POST /api/generate` + `GET /api/task/:id`，前端默认指向它；在 Worker Settings → Secrets 配 `HF_TOKEN`（免费 ACE-Step 引擎，已配好）或 `SUNO_API_KEY` / `LYRIA_API_KEY` 后自动一键出歌。配 `POLLINATIONS_KEY` 后 AI 写词走带密钥通道（绕开匿名 402 限额），页面「🗣 语音试听」可用；日限流为出歌 12 次 / 写词 40 次 / 语音试听 20 次（按 IP，按自然天重置）。
 - **歌词 MV 工坊（纯前端）**：Canvas 16:9 逐字点亮歌词预览（用成曲音频或本机音频驱动，无音频时按歌曲时长自动推演）；`MediaRecorder` 录制导出 WebM；免费 AI 为每句歌词生成分镜 + 即梦AI 提示词（失败时回退本地模板）；下载 SRT 字幕可直接导入剪映 / OpenFilm。
 - **免费做 MV 的组合**：剪映 + 妙音AI / 即梦AI（全程免费），或开源 MIT 的 [OpenFilm](https://github.com/openfilm/openfilm)（本地免费、逐字动画字幕，桌面版或 `npx skills add openfilm/openfilm`）。
 - **关于免费整首音频**：Cloudflare Workers AI 无音乐生成模型；Hugging Face 免费 Space 的匿名 API 受 ZeroGPU 时长/安全校验限制，但拿到一个 HF 账号 token（`X-HF-Authorization: Bearer ...`）后即可免费调用 ACE-Step Space 出带人声的整首歌（v1.5 已接好，公共 GPU 偶有排队）；更稳的免费方案仍是本机 GPU（ACE-Step-1.5 / YuE）。

@@ -1,5 +1,5 @@
 /**
- * 一语成歌 · 音频引擎 Worker（v1.8）
+ * 一语成歌 · 音频引擎 Worker（v1.9）
  * 协议：
  *   GET  /api/health                  -> {ok, service, suno, lyria, ace, kv, r2, auth, limits}
  *   GET  /api/file/:key               -> 从 R2 读取永久归档音频（启用 R2 后）
@@ -8,6 +8,7 @@
  *   POST /api/lyrics {prompt}         -> {text, model}   （AI 写词的同域代理）
  *   POST /api/tts {text,voice?,model?} -> audio/mpeg     （歌词/文本语音试听，同域代理）
  *   GET  /api/audio?u=<url>           -> 音频代理（白名单域名，带 CORS + Range）
+ * 所有 JSON 响应带 X-Request-Id，便于前端报错时与 Cloudflare 日志对齐。
  * 音频后端（在 CF Worker Secrets 里配，不进源码）：
  *   - SUNO_API_KEY + SUNO_API_BASE（默认 https://api.sunoapi.org/api/v1）
  *   - LYRIA_API_KEY + LYRIA_API_BASE（Gemini 兼容端点）
@@ -22,15 +23,38 @@ const CORS = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization',
   'Content-Type': 'application/json; charset=utf-8'
 };
+let requestId = '';
 const json = (data, status = 200, extra = {}) =>
-  new Response(JSON.stringify(data), { status, headers: { ...CORS, ...extra } });
+  new Response(JSON.stringify(data), { status, headers: { ...CORS, 'X-Request-Id': requestId, ...extra } });
 const MEM = new Map(); // 没配 KV 时的兜底任务表 / 限流表
 
-const LIMITS = { generate: 12, lyrics: 40 }; // 每 IP 每日上限（防止免费额度被刷）
+const LIMITS = { generate: 12, lyrics: 40, tts: 20 }; // 每 IP 每日上限（防止免费额度被刷）
 const ACE_TIMEOUT_MS = 240000; // ACE 排队 + 生成总时限
 const LYRIC_CACHE_TTL = 86400; // 写词结果缓存 24 小时，减少 Pollinations 429
+const TTS_CACHE_TTL = 86400; // 语音试听结果缓存 24 小时，同文本不再计费
 const POLLINATIONS_BASE = 'https://gen.pollinations.ai';
 const TTS_VOICES = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'];
+
+// 限流计数器必须覆盖整个自然天：KV TTL 若写成 90 秒，"每日限额"会退化成每 90 秒重置
+function secondsUntilEndOfDay() {
+  const now = new Date();
+  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) + 86400000);
+  return Math.max(1, Math.ceil((end.getTime() - now.getTime()) / 1000));
+}
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+/** 带退避的 fetch：5xx / 网络错误重试，402/429 与其它 4xx 直接返回不重试 */
+async function fetchWithRetry(url, opts, { tries = 2, baseMs = 700 } = {}) {
+  let lastErr = '';
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(url, opts);
+      if (r.ok || r.status === 402 || r.status === 429) return r;
+      lastErr = 'HTTP ' + r.status;
+    } catch (e) { lastErr = String(e && e.message || e); }
+    if (i < tries - 1) await sleep(baseMs * (i + 1));
+  }
+  throw new Error('请求失败（已重试 ' + tries + ' 次）：' + lastErr);
+}
 
 /* ---------- 简单限流 / 可选口令 ---------- */
 function clientIp(request) {
@@ -51,7 +75,7 @@ async function checkLimit(env, kind, ip) {
       count = Number(await env.TASKS_KV.get(key)) || 0;
       if (count >= cap) return { ok: false, remaining: 0 };
       count += 1;
-      await env.TASKS_KV.put(key, String(count), { expirationTtl: 90000 });
+      await env.TASKS_KV.put(key, String(count), { expirationTtl: secondsUntilEndOfDay() });
       return { ok: true, remaining: Math.max(0, cap - count) };
     } catch { /* KV 出错则退回内存 */ }
   }
@@ -68,11 +92,12 @@ async function checkLimit(env, kind, ip) {
 }
 
 /* ---------- 任务表 ---------- */
-async function taskSet(env, id, data) {
+async function taskSet(env, id, data, ttl = 7200) {
   if (env && env.TASKS_KV) {
-    try { await env.TASKS_KV.put('task:' + id, JSON.stringify(data), { expirationTtl: 3600 }); return; } catch { /* 落到内存 */ }
+    try { await env.TASKS_KV.put('task:' + id, JSON.stringify(data), { expirationTtl: ttl }); return; } catch { /* 落到内存 */ }
   }
-  MEM.set('task:' + id, data);
+  // 内存兜底也记过期时间，避免 isolate 长期挂着占内存
+  MEM.set('task:' + id, ttl ? { data, exp: Date.now() + ttl * 1000 } : data);
 }
 async function taskGet(env, id) {
   if (env && env.TASKS_KV) {
@@ -81,7 +106,10 @@ async function taskGet(env, id) {
       if (s) return JSON.parse(s);
     } catch { /* 落到内存 */ }
   }
-  return MEM.get('task:' + id) || null;
+  const entry = MEM.get('task:' + id);
+  if (entry == null) return null;
+  if (entry && typeof entry === 'object' && entry.exp && entry.exp < Date.now()) { MEM.delete('task:' + id); return null; }
+  return entry && typeof entry === 'object' && entry.exp ? entry.data : entry;
 }
 /* 取消标记独立于任务记录：避免 KV 最终一致 / 多 isolate 下 acePoll 把 cancelled 覆盖回 failed */
 async function isCancelled(env, id) {
@@ -93,13 +121,17 @@ async function isCancelled(env, id) {
 async function markCancelled(env, id) {
   MEM.set('cancel:' + id, true);
   if (env && env.TASKS_KV) {
-    try { await env.TASKS_KV.put('cancel:' + id, '1', { expirationTtl: 3600 }); } catch { /* 内存标记仍生效 */ }
+    try { await env.TASKS_KV.put('cancel:' + id, '1', { expirationTtl: 7200 }); } catch { /* 内存标记仍生效 */ }
   }
 }
 
 async function lyricCacheKey(prompt) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(prompt));
   return 'lyric:' + [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function ttsCacheKey(text, voice, model) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('tts|' + voice + '|' + model + '|' + text));
+  return 'tts:' + [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 /* ---------- 可选 R2 成曲永久归档（配置 AUDIO_BUCKET 绑定后自动启用）---------- */
@@ -245,12 +277,13 @@ export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
     const url = new URL(request.url);
+    requestId = crypto.randomUUID().slice(0, 8); // 与 Cloudflare 日志对齐用
 
     if (url.pathname === '/' || url.pathname === '/api/health') {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.8',
+        version: '1.9',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
@@ -283,6 +316,7 @@ export default {
       h.set('Accept-Ranges', 'bytes');
       h.set('Cache-Control', 'public, max-age=3600');
       h.set('Access-Control-Allow-Origin', '*');
+      h.set('X-Request-Id', requestId);
       h.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
       const cl = up.headers.get('Content-Length'); if (cl) h.set('Content-Length', cl);
       const cr = up.headers.get('Content-Range'); if (cr) h.set('Content-Range', cr);
@@ -317,7 +351,7 @@ export default {
         try {
           const headers = { 'Content-Type': 'application/json' };
           if (env.POLLINATIONS_KEY) headers.Authorization = 'Bearer ' + env.POLLINATIONS_KEY;
-          const r = await fetch(env.POLLINATIONS_KEY
+          const r = await fetchWithRetry(env.POLLINATIONS_KEY
             ? POLLINATIONS_BASE + '/v1/chat/completions'
             : 'https://text.pollinations.ai/openai', {
             method: 'POST',
@@ -350,18 +384,33 @@ export default {
     if (url.pathname === '/api/tts' && request.method === 'POST') {
       if (!checkAuth(request, env)) return json({ error: '访问口令不对' }, 401);
       if (!env.POLLINATIONS_KEY) return json({ error: '未配置 POLLINATIONS_KEY，语音试听不可用' }, 503);
-      const rl = await checkLimit(env, 'lyrics', clientIp(request));
-      if (!rl.ok) return json({ error: '今日语音试听次数已用完，明天再试' }, 429, { 'X-RateLimit-Remaining': '0' });
       let body;
       try { body = await request.json(); } catch { return json({ error: '请求体需为 JSON' }, 400); }
       const text = body && typeof body.text === 'string' ? body.text.trim() : '';
-      if (!text) return json({ error: '缺少 text' }, 400, { 'X-RateLimit-Remaining': String(rl.remaining) });
+      if (!text) return json({ error: '缺少 text' }, 400);
       if (text.length > 2000) return json({ error: '文本过长（最多 2000 字）' }, 400);
       const voice = TTS_VOICES.includes(body.voice) ? body.voice : 'nova';
       const model = ['openai/tts-1', 'openai/tts-1-hd'].includes(body.model) ? body.model : 'openai/tts-1';
+      // 同一文本+音色走缓存：命中时不计次数、不调上游，与写词缓存同策略
+      const ck = await ttsCacheKey(text, voice, model);
+      if (env.TASKS_KV) {
+        try {
+          const hit = await env.TASKS_KV.get(ck);
+          if (hit) {
+            const h = new Headers();
+            h.set('Content-Type', 'audio/mpeg');
+            h.set('X-Cache', 'HIT');
+            h.set('X-Request-Id', requestId);
+            h.set('Access-Control-Allow-Origin', '*');
+            return new Response(Buffer.from(hit, 'base64'), { status: 200, headers: h });
+          }
+        } catch { /* 缓存失败则继续正常请求 */ }
+      }
+      const rl = await checkLimit(env, 'tts', clientIp(request));
+      if (!rl.ok) return json({ error: '今日语音试听次数已用完，明天再试' }, 429, { 'X-RateLimit-Remaining': '0' });
       let up;
       try {
-        up = await fetch(POLLINATIONS_BASE + '/v1/audio/speech', {
+        up = await fetchWithRetry(POLLINATIONS_BASE + '/v1/audio/speech', {
           method: 'POST',
           headers: { Authorization: 'Bearer ' + env.POLLINATIONS_KEY, 'Content-Type': 'application/json' },
           body: JSON.stringify({ model, voice, input: text })
@@ -373,9 +422,17 @@ export default {
         const detail = (await up.text().catch(() => '')).slice(0, 200);
         return json({ error: '语音生成失败 HTTP ' + up.status + ' ' + detail }, 502);
       }
+      if (env.TASKS_KV) {
+        try {
+          const buf = Buffer.from(await up.arrayBuffer());
+          if (buf.length > 0) await env.TASKS_KV.put(ck, buf.toString('base64'), { expirationTtl: TTS_CACHE_TTL });
+        } catch { /* 缓存失败不影响试听 */ }
+      }
       const h = new Headers();
       h.set('Content-Type', up.headers.get('Content-Type') || 'audio/mpeg');
       h.set('Cache-Control', 'private, max-age=3600');
+      h.set('X-Cache', 'MISS');
+      h.set('X-Request-Id', requestId);
       h.set('Access-Control-Allow-Origin', '*');
       h.set('X-RateLimit-Remaining', String(rl.remaining));
       return new Response(up.body, { status: 200, headers: h });

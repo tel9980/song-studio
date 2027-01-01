@@ -1,4 +1,4 @@
-/* 一语成歌 · 前端逻辑 v1.8（零依赖） */
+/* 一语成歌 · 前端逻辑 v1.9（零依赖） */
 (function () {
   'use strict';
 
@@ -189,6 +189,7 @@
     $('exportBtn').addEventListener('click', exportTxt);
     let ttsUrl = null;
     const ttsAudio = $('ttsAudio');
+    const ttsMem = new Map(); // 同一文本+音色在本机复用，避免重复请求 Worker
     function stopTts() {
       ttsAudio.pause();
       if (ttsUrl) { URL.revokeObjectURL(ttsUrl); ttsUrl = null; }
@@ -201,7 +202,20 @@
       if (!API_BASE) { toast('未配置音频引擎地址'); return; }
       const text = $('lyrics').value.trim();
       if (!text) { toast('请先生成或填写歌词'); return; }
+      const voice = $('ttsVoice').value;
+      const memKey = text + '|' + voice;
       const btn = $('ttsBtn');
+      // 同一文本+音色直接用本机缓存，不再请求 Worker（也不再计次数）
+      if (ttsMem.has(memKey)) {
+        stopTts();
+        ttsUrl = ttsMem.get(memKey);
+        ttsAudio.src = ttsUrl;
+        $('ttsBox').hidden = false;
+        $('ttsStop').hidden = false;
+        await ttsAudio.play().catch(() => {});
+        toast('已使用本机缓存的试听');
+        return;
+      }
       if (!btn.disabled) {
         stopTts();
         btn.disabled = true;
@@ -209,14 +223,16 @@
         try {
           const r = await fetch(API_BASE + '/api/tts', {
             method: 'POST', headers: apiHeaders(),
-            body: JSON.stringify({ text, voice: $('ttsVoice').value })
+            body: JSON.stringify({ text, voice })
           });
           if (!r.ok) {
             const d = await r.json().catch(() => ({}));
-            throw new Error(d.error || 'HTTP ' + r.status);
+            const rid = r.headers.get('x-request-id');
+            throw new Error((d.error || 'HTTP ' + r.status) + (rid ? '（请求号 ' + rid + '）' : ''));
           }
           const blob = await r.blob();
           ttsUrl = URL.createObjectURL(blob);
+          ttsMem.set(memKey, ttsUrl);
           ttsAudio.src = ttsUrl;
           $('ttsBox').hidden = false;
           $('ttsStop').hidden = false;
