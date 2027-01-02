@@ -165,17 +165,22 @@ describe('checkLimitAtomic', () => {
 });
 
 describe('lyricProviders（写词通道顺序）', () => {
-  const fn = loadWorkerFn('lyricProviders', fetch, { POLLINATIONS_BASE: 'https://gen.pollinations.ai' });
+  const fn = loadWorkerFn('lyricProviders', fetch, {
+    POLLINATIONS_BASE: 'https://gen.pollinations.ai',
+    GEMINI_OFFICIAL_BASE: 'https://generativelanguage.googleapis.com/v1beta/openai'
+  });
 
-  it('配了 GEMINI_API_KEY：Gemini 反代排第一，Pollinations 兜底', () => {
+  it('配了 GEMINI_API_KEY：官方 Gemini 排第一，反代第二，Pollinations 兜底', () => {
     const p = fn({ GEMINI_API_KEY: 'g', POLLINATIONS_KEY: 'p' });
-    expect(p.map(x => x.id)).toEqual(['gemini', 'pollinations']);
-    expect(p[0].url).toBe('https://ge.1211.cc.cd/v1/chat/completions');
+    expect(p.map(x => x.id)).toEqual(['gemini', 'gemini-proxy', 'pollinations']);
+    expect(p[0].url).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+    expect(p[0].models).toEqual(['gemini-flash-lite-latest', 'gemini-2.5-flash']);
     expect(p[0].key).toBe('g');
-    expect(p[0].models).toEqual(['models/gemini-3.5-flash-lite']);
     expect(p[0].extra.max_tokens).toBe(1500);
-    expect(p[1].url).toBe('https://gen.pollinations.ai/v1/chat/completions');
-    expect(p[1].models).toEqual(['openai/gpt-5.4-nano', 'tencent/hy4.1-flash']);
+    expect(p[1].url).toBe('https://ge.1211.cc.cd/v1/chat/completions');
+    expect(p[1].models).toEqual(['models/gemini-3.5-flash-lite']);
+    expect(p[2].url).toBe('https://gen.pollinations.ai/v1/chat/completions');
+    expect(p[2].models).toEqual(['openai/gpt-5.4-nano', 'tencent/hy4.1-flash']);
   });
 
   it('没配 Gemini：只有 Pollinations；没配 POLLINATIONS_KEY 走匿名端点', () => {
@@ -188,8 +193,14 @@ describe('lyricProviders（写词通道顺序）', () => {
 
   it('GEMINI_BASE / GEMINI_MODEL 可覆盖，地址尾斜杠会去掉', () => {
     const p = fn({ GEMINI_API_KEY: 'g', GEMINI_BASE: 'https://x.example/v1/', GEMINI_MODEL: 'models/foo' });
-    expect(p[0].url).toBe('https://x.example/v1/chat/completions');
-    expect(p[0].models).toEqual(['models/foo']);
+    expect(p[1].url).toBe('https://x.example/v1/chat/completions');
+    expect(p[1].models).toEqual(['models/foo']);
+  });
+
+  it('GEMINI_PROXY_ONLY=1：只走反代，不打官方端点', () => {
+    const p = fn({ GEMINI_API_KEY: 'g', GEMINI_PROXY_ONLY: '1' });
+    expect(p.map(x => x.id)).toEqual(['gemini-proxy', 'pollinations']);
+    expect(p[0].url).toBe('https://ge.1211.cc.cd/v1/chat/completions');
   });
 
   it('env 为空也不炸', () => {
@@ -288,7 +299,10 @@ describe('ACE 备用 Space 池（v1.14）', () => {
       aceCaption: () => 'cap',
       cleanLyricsForAce: (x) => x,
       aceDuration: () => 60,
-      sleep: async () => {}
+      sleep: async () => {},
+      aceSpaceParams: async () => null,
+      aceBuildData: (p, o, legacy) => legacy,
+      ACE_SPACE_PARAMS: new Map()
     });
     const r = await fn({ HF_TOKEN: 't' }, { voice: '女声', lyrics: 'hello', length: 'short' });
     expect(r.eventId).toBe('evt-1');

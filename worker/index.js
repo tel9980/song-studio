@@ -28,6 +28,8 @@ const CORS = {
   'Content-Type': 'application/json; charset=utf-8'
 };
 let requestId = '';
+let aceTokenCoolUntil = 0; // isolate 内记住「账号名额刚被拒」，避免每次都先撞一次 402/429
+let metricsCleanDay = ''; // 埋点表按天清一次 30 天前的旧数据
 const json = (data, status = 200, extra = {}) =>
   new Response(JSON.stringify(data), { status, headers: { ...CORS, 'X-Request-Id': requestId, ...extra } });
 const MEM = new Map();   // 没配 KV 时的兜底任务表
@@ -37,6 +39,8 @@ const LIMITS = { generate: 12, lyrics: 40, tts: 20 }; // 每 IP 每日上限（�
 const GLOBAL_LIMITS = { generate: 200 }; // 全站每日总上限（保护免费 GPU 额度，可用 GLOBAL_DAILY_LIMIT 覆盖）
 const METRIC_EVENTS = new Set(['generate', 'lyrics', 'tts', 'mv', 'play', 'download', 'share']); // /api/metrics 只认这几个事件名
 const ACE_TIMEOUT_MS = 240000; // ACE 排队 + 生成总时限
+const ACE_TOKEN_COOLDOWN_MS = 10 * 60 * 1000; // HF 账号格（GPU 配额）用尽后，这段时间内直接匿名提交
+const GEMINI_OFFICIAL_BASE = 'https://generativelanguage.googleapis.com/v1beta/openai';
 const LYRIC_CACHE_TTL = 86400; // 写词结果缓存 24 小时，减少 Pollinations 429
 const TTS_CACHE_TTL = 86400; // 语音试听结果缓存 24 小时，同文本不再计费
 const AUDIO_KV_TTL = 30 * 86400; // 没开 R2 时成曲存 KV 的保留天数
@@ -47,16 +51,29 @@ const TTS_VOICES = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'];
 
 /**
  * AI 写词的上游通道（按顺序尝试，前一个失败自动落到下一个）：
- * Gemini 反代（OpenAI 兼容 /chat/completions）→ Pollinations。
- * 反代地址和模型都可用环境变量覆盖，密钥不落源码。
+ * 1) Gemini 官方 OpenAI 兼容端点（默认优先：歌词不再经过第三方反代）
+ * 2) Gemini 反代（OpenAI 兼容 /chat/completions，老配置继续可用）
+ * 3) Pollinations（免费兜底）
+ * 官方端点失败（例如 GEMINI_API_KEY 只对反代有效）会自动落到反代，无需人工切。
+ * GEMINI_PROXY_ONLY=1 可跳过官方端点、退回「只用反代」的老行为。
  */
 export function lyricProviders(env) {
   const out = [];
   if (env && env.GEMINI_API_KEY) {
+    const proxyOnly = String(env.GEMINI_PROXY_ONLY || '') === '1';
     const base = String(env.GEMINI_BASE || 'https://ge.1211.cc.cd/v1').replace(/\/+$/, '');
     const model = env.GEMINI_MODEL || 'models/gemini-3.5-flash-lite';
+    if (!proxyOnly) {
+      out.push({
+        id: 'gemini',
+        url: GEMINI_OFFICIAL_BASE + '/chat/completions',
+        key: env.GEMINI_API_KEY,
+        models: [env.GEMINI_OFFICIAL_MODEL || 'gemini-flash-lite-latest', 'gemini-2.5-flash'],
+        extra: { max_tokens: 1500 }, // 歌词够用，防跑飞
+      });
+    }
     out.push({
-      id: 'gemini',
+      id: 'gemini-proxy',
       url: base + '/chat/completions',
       key: env.GEMINI_API_KEY,
       models: [model],
@@ -393,6 +410,25 @@ async function refundTask(env, t) {
   return ok;
 }
 
+/* ---------- 任务轮询租约：同一任务同一时间只允许一个请求真的去上游取结果 ----------
+ * 前端每 3 秒轮询一次，多标签页 / 慢网络重试会叠出并发请求；没有租约时它们会同时
+ * acePoll，甚至各自触发「自动重提」（重复排队 + 重复退额度）。
+ * D1 里一条 upsert 原子抢锁，meta.changes=1 表示抢到；没配 D1 时退化为不保护（老行为）。 */
+async function leaseAcquire(env, key, ms) {
+  if (!env || !env.RATE_DB) return true;
+  const now = Date.now();
+  try {
+    const r = await env.RATE_DB.prepare(
+      'INSERT INTO task_leases (id, until) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET until = excluded.until WHERE task_leases.until < ?'
+    ).bind(key, now + ms, now).run();
+    return !!(r && r.meta && r.meta.changes > 0);
+  } catch { return true; }
+}
+async function leaseRelease(env, key) {
+  if (!env || !env.RATE_DB) return;
+  try { await env.RATE_DB.prepare('DELETE FROM task_leases WHERE id = ?').bind(key).run(); } catch { /* ignore */ }
+}
+
 async function lyricCacheKey(prompt) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(prompt));
   return 'lyric:' + [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -415,16 +451,84 @@ function base64ToArray(b64) {
   return bytes;
 }
 
-/* ---------- 可选 R2 成曲永久归档（配置 AUDIO_BUCKET 绑定后自动启用）----------
- * 流式管道：直接把上游响应体 pipe 到 R2，不先全量下载到内存。
- * 大文件（3 分钟歌曲可达 20-30MB）不会再占满 Worker 内存。
- * 没开 R2（免费额度常见）时退到 KV：base64 存 30 天，单首上限 8MB，
- * 让用户换设备 / 隔天回来还能播自己的歌。 */
+/* ---------- 成曲归档：R2（永久）/ KV（30 天，≤8MB）/ 天翼云盘（长期底稿）----------
+ * 流式管道：R2 直接用上游响应体 put，不先全量下载到内存。
+ * 没开 R2（免费额度常见）时先落 KV（≤8MB，读得快），再往天翼云盘（OpenList WebDAV）
+ * 存一份长期底稿——以前 >8MB 的 wav 到这里就丢了，2–3 分钟的歌基本全是这个体积。
+ * 天翼云盘的读走 /api/file/ol/audio/…（服务端转存，凭据不出 Worker）。 */
+const OPENLIST_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
+const OPENLIST_URL_DEFAULT = 'https://ol.1211.cc.cd';
+const OPENLIST_DIR_DEFAULT = '天翼云盘/cf/song-studio';
+async function openListConfig(env) {
+  // URL 有默认值（本机这台 OpenList），没有账号密码才视为未配置。
+  // 凭据优先读 Worker secret；secret 没绑上时退到 KV 的 cfg:openlist（{user,pass}），
+  // 这样改凭据不用重新部署，也不会把账号密码写进公开仓库。
+  if (!env) return null;
+  let user = env.OPENLIST_USER, pass = env.OPENLIST_PASS;
+  if (!user || !pass) {
+    try {
+      const kv = env.TASKS_KV ? await env.TASKS_KV.get('cfg:openlist', 'json') : null;
+      if (kv && kv.user && kv.pass) { user = kv.user; pass = kv.pass; }
+    } catch { /* 读 KV 失败就当没配 */ }
+  }
+  if (!user || !pass) return null;
+  const base = String(env.OPENLIST_URL || OPENLIST_URL_DEFAULT).replace(/\/+$/, '');
+  const dir = String(env.OPENLIST_DIR || OPENLIST_DIR_DEFAULT).replace(/^\/+|\/+$/g, '');
+  return { base, dir, auth: 'Basic ' + btoa(String(user) + ':' + String(pass)) };
+}
+function openListUrl(cfg, rel) {
+  const segs = [cfg.dir, rel].filter(Boolean).join('/').split('/').filter(Boolean).map(encodeURIComponent);
+  return `${cfg.base}/dav/${segs.join('/')}`;
+}
+/** 逐级 MKCOL；已存在会回 405，忽略 */
+async function openListEnsureDir(cfg, rel) {
+  const dirs = String(rel).split('/').slice(0, -1);
+  for (let i = 1; i <= dirs.length; i++) {
+    try {
+      await fetch(openListUrl(cfg, dirs.slice(0, i).join('/')), {
+        method: 'MKCOL',
+        headers: { Authorization: cfg.auth, 'User-Agent': OPENLIST_UA },
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch { /* 目录在不在都继续 */ }
+  }
+}
+/** 上传到天翼云盘（key 形如 audio/xxx.wav）；成功返回 true */
+async function openListPut(env, rel, buf, contentType) {
+  const cfg = await openListConfig(env);
+  if (!cfg) return false;
+  try {
+    await openListEnsureDir(cfg, rel);
+    const r = await fetch(openListUrl(cfg, rel), {
+      method: 'PUT',
+      headers: { Authorization: cfg.auth, 'User-Agent': OPENLIST_UA, 'Content-Type': contentType || 'application/octet-stream' },
+      body: buf,
+      signal: AbortSignal.timeout(Math.min(240000, 60000 + Math.round(buf.byteLength / 1024) * 8)),
+    });
+    return r.ok;
+  } catch { return false; }
+}
+function audioMimeByExt(ext) { return ext === 'mp3' ? 'audio/mpeg' : ext === 'ogg' ? 'audio/ogg' : 'audio/wav'; }
+function audioExtOf(ct) { return /mpeg|mp3/i.test(ct) ? 'mp3' : /ogg/i.test(ct) ? 'ogg' : 'wav'; }
+/** 存一份已拿到的音频字节：KV（≤8MB）优先，其次天翼云盘；返回浏览器可用的地址（都没有为 null） */
+async function storeAudioBuffer(env, id, buf, ct, origin) {
+  const ext = audioExtOf(ct);
+  const key = `audio/${id}.${ext}`;
+  let kvUrl = '';
+  if (env && env.TASKS_KV && buf.byteLength <= AUDIO_KV_MAX) {
+    try {
+      await env.TASKS_KV.put(key, arrayToBase64(buf), { expirationTtl: AUDIO_KV_TTL });
+      kvUrl = `${origin}/api/file/${key}`;
+    } catch { /* 落 KV 失败继续试云盘 */ }
+  }
+  let olUrl = '';
+  if (await openListPut(env, key, buf, ct || audioMimeByExt(ext))) olUrl = `${origin}/api/file/ol/${key}`;
+  return kvUrl || olUrl || null;
+}
 async function archiveAudio(env, id, rawUrl, origin) {
   if (!env || !/^https:/i.test(rawUrl || '')) return null;
   const useR2 = !!env.AUDIO_BUCKET;
-  const useKv = !useR2 && !!env.TASKS_KV;
-  if (!useR2 && !useKv) return null;
+  if (!useR2 && !env.TASKS_KV && !(await openListConfig(env))) return null;
   let r;
   try {
     r = await fetch(rawUrl, { signal: AbortSignal.timeout(120000) });
@@ -432,20 +536,41 @@ async function archiveAudio(env, id, rawUrl, origin) {
   if (!r.ok || !r.body) return null;
   const ct = r.headers.get('Content-Type') || 'audio/wav';
   if (!/^(audio\/|application\/octet-stream)/i.test(ct)) return null;
-  const ext = /mpeg|mp3/i.test(ct) ? 'mp3' : /ogg/i.test(ct) ? 'ogg' : 'wav';
-  const key = `audio/${id}.${ext}`;
+  const key = `audio/${id}.${audioExtOf(ct)}`;
   if (useR2) {
     try {
       await env.AUDIO_BUCKET.put(key, r.body, { httpMetadata: { contentType: ct } });
       return `${origin}/api/file/${key}`;
     } catch { return null; } // 归档失败不影响出歌
   }
+  let buf;
+  try { buf = await r.arrayBuffer(); } catch { return null; }
+  try { return await storeAudioBuffer(env, id, buf, ct, origin); } catch { return null; }
+}
+
+/** 从本站已归档的音频里取回字节（分享转存用，不走自请求） */
+async function ownAudioBytes(env, pathname) {
+  const m = String(pathname || '').match(/^\/api\/file\/(ol\/)?audio\/([A-Za-z0-9_-]+\.(?:wav|mp3|ogg))$/);
+  if (!m) return null;
+  const key = 'audio/' + m[2];
   try {
-    const buf = await r.arrayBuffer();
-    if (buf.byteLength > AUDIO_KV_MAX) return null; // 太大就不存了，前端还有本机缓存兜底
-    await env.TASKS_KV.put(key, arrayToBase64(buf), { expirationTtl: AUDIO_KV_TTL });
-    return `${origin}/api/file/${key}`;
-  } catch { return null; }
+    if (m[1]) {
+      const cfg = await openListConfig(env);
+      if (!cfg) return null;
+      const r = await fetch(openListUrl(cfg, key), { headers: { Authorization: cfg.auth, 'User-Agent': OPENLIST_UA }, signal: AbortSignal.timeout(120000) });
+      if (!r.ok) return null;
+      return await r.arrayBuffer();
+    }
+    if (env && env.AUDIO_BUCKET) {
+      const o = await env.AUDIO_BUCKET.get(key);
+      if (o) return await o.arrayBuffer();
+    }
+    if (env && env.TASKS_KV) {
+      const b = await env.TASKS_KV.get(key);
+      if (b) return base64ToArray(b).buffer;
+    }
+  } catch { /* 读不到就当没有 */ }
+  return null;
 }
 
 /* ---------- 音频代理白名单 ---------- */
@@ -476,7 +601,9 @@ function toProxyUrl(env, raw, origin) {
 }
 
 /* ---------- 免费 ACE-Step（Hugging Face Space，异步任务）---------- */
-const ACE_SPACE_DEFAULT = 'https://dlayy-ace-step-15-demo.hf.space';
+// 主 Space + 备用 Space（同一个 ACE-Step 1.5 模型，另一个公开复刻）：
+// 主 Space 排队卡死/报错时自动换到备用，不用手动改配置
+const ACE_SPACE_DEFAULT = 'https://dlayy-ace-step-15-demo.hf.space,https://yfc-daniel-ace-step-1-5-demo.hf.space';
 /** ACE_SPACE 支持逗号分隔的候选 Space 池，按顺序尝试；留空用默认 Space */
 function aceSpaces(env) {
   const raw = (env && env.ACE_SPACE) || ACE_SPACE_DEFAULT;
@@ -523,12 +650,38 @@ function cleanLyricsForAce(lyrics) {
     return s;
   }).filter(Boolean).join('\n').trim();
 }
+/** 这些报错说明「带账号提交」这条路暂时走不通（GPU 配额用尽 / ZeroGPU 限流），该冷却了 */
+function aceQuotaError(msg) {
+  return /quota|zerogpu|gpu|rate.?limit|exceeded|429|402|配额|额度|频率/i.test(String(msg || ''));
+}
+/** 账号格冷却中？冷却期内直接匿名提交，省掉一次注定失败的往返 */
+async function aceTokenCooled(env) {
+  if (Date.now() < aceTokenCoolUntil) return true;
+  if (env && env.TASKS_KV) {
+    try { if (Number(await env.TASKS_KV.get('ace:token_cool')) > Date.now()) return true; } catch { /* ignore */ }
+  }
+  return false;
+}
+async function coolAceToken(env) {
+  const until = Date.now() + ACE_TOKEN_COOLDOWN_MS;
+  aceTokenCoolUntil = until;
+  if (env && env.TASKS_KV) {
+    try { await env.TASKS_KV.put('ace:token_cool', String(until), { expirationTtl: Math.ceil(ACE_TOKEN_COOLDOWN_MS / 1000) + 60 }); } catch { /* ignore */ }
+  }
+}
 async function aceSubmit(env, body, opts) {
   const tries = (opts && opts.tries) || 2;
   const instrumental = /纯音乐|无人声|instrumental/.test(String(body.voice || ''));
   const lyrics = instrumental ? '' : cleanLyricsForAce(body.lyrics);
   const lang = !lyrics ? 'unknown' : /[\u4e00-\u9fff]/.test(lyrics) ? 'zh' : 'en';
-  const data = [aceCaption(body), lyrics, instrumental, aceDuration(body.length), 0, '', '', lang, false, 8, -1];
+  // 不同 ACE-Step Space 的 /generate 入参顺序不一样（备用 Space 就少了 vocal_language，
+  // batch_size 提前到第 5 位），按 Space 自报的参数表拼数组，对不上再退回默认 11 参顺序。
+  const overrides = {
+    caption: aceCaption(body), lyrics, instrumental, duration: aceDuration(body.length),
+    bpm: 0, keyscale: '', timesignature: '', vocal_language: lang,
+    thinking: false, inference_steps: 8, seed: -1, batch_size: 1,
+  };
+  const legacyData = [overrides.caption, lyrics, instrumental, overrides.duration, 0, '', '', lang, false, 8, -1];
   // 这个 Space 公开可用：带 token 时按该 HF 账号的 GPU 配额计，配额用尽会直接回 error。
   // opts.anon 走匿名提交，作为 token 配额用尽时的兜底。
   const auth = (opts && opts.anon) ? {} : { 'X-HF-Authorization': 'Bearer ' + env.HF_TOKEN };
@@ -536,6 +689,8 @@ async function aceSubmit(env, body, opts) {
   let lastErr = '';
   const spaces = aceSpaces(env);
   for (const space of spaces) {
+    const params = await aceSpaceParams(space);
+    const data = aceBuildData(params, overrides, legacyData);
     const callBase = space + '/gradio_api/call/generate';
     for (let i = 0; i < tries; i++) {
       try {
@@ -558,6 +713,40 @@ async function aceSubmit(env, body, opts) {
     // 这个 Space 提交不上，换下一个候选 Space
   }
   throw new Error('ACE 提交失败（已重试）：' + lastErr);
+}
+const ACE_SPACE_PARAMS = new Map(); // space -> 参数表（每个 isolate 只问一次）
+/** 读 Space 的 /gradio_api/info，拿 /generate 的参数名/默认值/枚举；拿不到返回 null */
+async function aceSpaceParams(space) {
+  if (ACE_SPACE_PARAMS.has(space)) return ACE_SPACE_PARAMS.get(space);
+  let params = null;
+  try {
+    const r = await fetch(space + '/gradio_api/info', { signal: AbortSignal.timeout(8000) });
+    const j = await r.json().catch(() => null);
+    const g = j && j.named_endpoints && j.named_endpoints['/generate'];
+    if (g && Array.isArray(g.parameters) && g.parameters.length) {
+      params = g.parameters.map(p => ({
+        name: String((p && p.parameter_name) || '').toLowerCase(),
+        def: p && p.parameter_default,
+        enum: p && p.type && Array.isArray(p.type.enum) ? p.type.enum : null,
+      }));
+    }
+  } catch { /* 读不到就用默认顺序 */ }
+  ACE_SPACE_PARAMS.set(space, params);
+  return params;
+}
+/** 按参数表拼 data：有值用值（枚举对不上就用它自己的默认值），没值用它声明的默认 */
+function aceBuildData(params, over, legacy) {
+  if (!params || !params.length) return legacy;
+  return params.map(p => {
+    if (Object.prototype.hasOwnProperty.call(over, p.name)) {
+      const v = over[p.name];
+      if (p.enum && p.enum.length && !p.enum.includes(v)) return p.def !== undefined && p.def !== null ? p.def : p.enum[0];
+      return v;
+    }
+    if (p.def !== undefined && p.def !== null) return p.def;
+    if (p.enum && p.enum.length) return p.enum[0];
+    return '';
+  });
 }
 /** 读一次 SSE 事件流；已完成返回音频地址，仍在排队/生成返回 null（由 /api/task/:id 下次继续读） */
 async function acePoll(env, task) {
@@ -719,12 +908,15 @@ export default {
       return json({
         ok: true,
         service: 'song-studio-api',
-        version: '1.19+20270101151623',
+        version: '1.20+20270102011410',
         suno: !!env.SUNO_API_KEY,
         lyria: !!env.LYRIA_API_KEY,
         ace: !!env.HF_TOKEN,
         gemini: !!env.GEMINI_API_KEY,
+        geminiOfficial: !!env.GEMINI_API_KEY && String(env.GEMINI_PROXY_ONLY || '') !== '1',
         pollinations: !!env.POLLINATIONS_KEY,
+        openlist: !!(await openListConfig(env)),
+        aceSpaces: aceSpaces(env).length,
         kv: kvOk,
         r2: r2Ok,
         auth: !!env.ACCESS_TOKEN,
@@ -975,7 +1167,8 @@ export default {
         }
         if (env.HF_TOKEN) {
           // 异步：只提交排队拿 event_id，结果由 /api/task/:id 轮询，避免 Worker 长请求超时
-          const sub = await aceSubmit(env, body);
+          // 账号格（HF GPU 配额）刚被拒过就跳过 token，直接匿名排队
+          const sub = await aceSubmit(env, body, { anon: await aceTokenCooled(env) });
           await taskSet(env, taskId, {
             ...meta, status: 'running', provider: 'ace', eventId: sub.eventId, space: sub.space, anon: !!sub.anon,
             // 存一份出歌参数：上游偶发出错时自动重提，不用用户重新点一次
@@ -987,6 +1180,7 @@ export default {
         return json({ error: '音频引擎未配置：请先在 Worker Settings → Secrets 添加 SUNO_API_KEY / LYRIA_API_KEY / HF_TOKEN。免费 AI 写词仍可直接使用。' }, 503);
       } catch (e) {
         const msg = String(e.message || e);
+        if (aceQuotaError(msg) && /ACE 提交失败/.test(msg)) await coolAceToken(env);
         await refundLimit(env, 'generate', ip, meta.rlDay); // 提交失败，退回这次额度
         await taskSet(env, taskId, { ...meta, status: 'failed', error: msg, refunded: true });
         return json({ taskId, status: 'failed', error: msg, quotaRefunded: true }, 502, h);
@@ -1003,6 +1197,10 @@ export default {
         return json(taskOut(t));
       }
       if (t.status === 'running' && t.provider === 'ace') {
+        // 同一任务同一时间只让一个请求真的去上游取结果（多标签页 / 慢网络重试会叠出并发轮询）
+        const leaseKey = 'task:' + id;
+        if (!(await leaseAcquire(env, leaseKey, 90000))) return json({ ...taskOut(t), polling: true });
+        try {
         try {
           const remoteUrl = await acePoll(env, t);
           if (await isCancelled(env, id)) {
@@ -1040,10 +1238,14 @@ export default {
               return json(taskOut(t));
             } catch { /* 重提也失败，走下面的失败分支 */ }
           }
+          if (!t.anon && aceQuotaError(e && e.message)) await coolAceToken(env);
           t.status = 'failed';
           t.error = String(e.message || e);
           await refundTask(env, t);
           await taskSet(env, id, t);
+        }
+        } finally {
+          await leaseRelease(env, leaseKey);
         }
         return json(taskOut(t));
       }
@@ -1098,10 +1300,23 @@ export default {
         ms: Math.max(0, Math.min(600000, Number(d.ms) || 0)),
         error: String(d.error || '').slice(0, 120) // 失败时带上原因，方便看公共 GPU 到底卡在哪
       };
+      const mday = entry.at.slice(0, 10);
+      // 优先写 D1（append-only，不会像 KV 的读-改-写那样被并发覆盖、超过 500 条还丢最老的）
+      if (env.RATE_DB) {
+        try {
+          await env.RATE_DB.prepare('INSERT INTO metrics (at, day, event, provider, ok, ms, error) VALUES (?, ?, ?, ?, ?, ?, ?)')
+            .bind(entry.at, mday, entry.event, entry.provider, entry.ok ? 1 : 0, entry.ms, entry.error).run();
+          if (metricsCleanDay !== mday) {
+            metricsCleanDay = mday;
+            const cutoff = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+            await env.RATE_DB.prepare('DELETE FROM metrics WHERE day < ?').bind(cutoff).run().catch(() => {});
+          }
+          return json({ ok: true });
+        } catch { /* D1 写失败退回 KV */ }
+      }
       if (env.TASKS_KV) {
         try {
-          const day = new Date().toISOString().slice(0, 10);
-          const key = `metric:${day}:${event}`;
+          const key = `metric:${mday}:${event}`;
           const raw = await env.TASKS_KV.get(key);
           const arr = raw ? JSON.parse(raw) : [];
           arr.push(entry);
@@ -1118,12 +1333,24 @@ export default {
         return json({ error: '需要管理口令：Authorization: Bearer <ACCESS_TOKEN>' }, 403);
       }
       const day = String(url.searchParams.get('day') || isoDay()).slice(0, 10);
+      // D1 里按天取（失败再退回 KV）
+      let d1rows = null;
+      if (env.RATE_DB) {
+        try {
+          const res = await env.RATE_DB.prepare('SELECT event, provider, ok, ms, error FROM metrics WHERE day = ? LIMIT 20000').bind(day).all();
+          d1rows = res.results || [];
+        } catch { d1rows = null; }
+      }
       const events = {};
       for (const ev of METRIC_EVENTS) {
-        let raw = null;
-        if (env.TASKS_KV) { try { raw = await env.TASKS_KV.get(`metric:${day}:${ev}`); } catch { /* ignore */ } }
         let arr = [];
-        try { arr = raw ? JSON.parse(raw) || [] : []; } catch { arr = []; }
+        if (d1rows) {
+          arr = d1rows.filter(r => r && r.event === ev).map(r => ({ ok: !!r.ok, ms: r.ms, error: r.error }));
+        } else {
+          let raw = null;
+          if (env.TASKS_KV) { try { raw = await env.TASKS_KV.get(`metric:${day}:${ev}`); } catch { /* ignore */ } }
+          try { arr = raw ? JSON.parse(raw) || [] : []; } catch { arr = []; }
+        }
         const errs = new Map();
         let ok = 0, msSum = 0;
         for (const e of arr) {
@@ -1158,10 +1385,52 @@ export default {
       const rl = await checkLimit(env, 'share', clientIp(request));
       if (!rl.ok) return json({ error: '今天分享次数已用完，明天再试' }, 429, { 'X-RateLimit-Remaining': '0' });
       const id = crypto.randomUUID().slice(0, 8);
+      // 分享前把音频再存一份（share-<id>）：原来的临时链接会过期，朋友隔天打开就播不了
+      if (song.audioUrl) {
+        try {
+          let u = null;
+          try { u = new URL(song.audioUrl, url.origin); } catch { u = null; }
+          let archived = null;
+          if (u && u.origin === url.origin && /^\/api\/file\/(ol\/)?audio\//.test(u.pathname)) {
+            const buf = await ownAudioBytes(env, u.pathname);
+            if (buf) archived = await storeAudioBuffer(env, 'share-' + id, buf, audioMimeByExt(u.pathname.split('.').pop()), url.origin);
+          } else if (u) {
+            // /api/audio?u=…（代理地址）或上游直链：取出真实来源再转存
+            const raw = u.origin === url.origin && u.pathname === '/api/audio'
+              ? String(u.searchParams.get('u') || '')
+              : u.toString();
+            try {
+              const src = new URL(raw);
+              if (proxyAllowed(env, src)) archived = await archiveAudio(env, 'share-' + id, src.toString(), url.origin);
+            } catch { /* ignore */ }
+          }
+          if (archived) song.audioUrl = archived;
+        } catch { /* 转存失败不影响分享，音轨可能过期满 */ }
+      }
       try {
         await env.TASKS_KV.put('share:' + id, JSON.stringify(song), { expirationTtl: SHARE_TTL });
+        // 创建者凭证只存在服务端：撤销时比对，别人拿到分享 id 也删不了
+        const revokeToken = String(d && d.revokeToken || '');
+        if (/^[A-Za-z0-9_-]{16,64}$/.test(revokeToken)) {
+          await env.TASKS_KV.put('share-owner:' + id, revokeToken, { expirationTtl: SHARE_TTL });
+        }
       } catch { return json({ error: '分享保存失败，请稍后再试' }, 503); }
       return json({ ok: true, id, url: `${url.origin}/?song=${id}` });
+    }
+
+    /* ---- 撤销自己的分享：必须带创建时给的那串 revokeToken ---- */
+    const mrev = url.pathname.match(/^\/api\/share\/([A-Za-z0-9_-]{4,32})\/revoke$/);
+    if (mrev && request.method === 'POST') {
+      if (!env.TASKS_KV) return json({ error: '分享需要 KV 存储，当前未配置' }, 503);
+      const id = mrev[1];
+      if (!shareIdOk(id)) return json({ error: '分享链接无效' }, 400);
+      const body = await request.json().catch(() => null);
+      const token = String(body && body.token || '');
+      const owner = await env.TASKS_KV.get('share-owner:' + id).catch(() => null);
+      if (!owner || !token || owner !== token) return json({ error: '只有创建者能撤销这条分享' }, 403);
+      await env.TASKS_KV.delete('share:' + id).catch(() => {});
+      await env.TASKS_KV.delete('share-owner:' + id).catch(() => {});
+      return json({ ok: true });
     }
 
     if (url.pathname.startsWith('/api/share/') && request.method === 'GET') {
@@ -1230,6 +1499,33 @@ export default {
       if (!body) return json({ error: '音频不存在' }, 404);
       if (total) h.set('Content-Length', String(total));
       return new Response(body, { headers: h });
+    }
+
+    /* ---- 天翼云盘里的成曲（OpenList WebDAV 转存）：凭据只在 Worker 里，浏览器只能读 audio/ 下的文件 ---- */
+    const mol = url.pathname.match(/^\/api\/file\/ol\/(audio\/[A-Za-z0-9_-]+\.(wav|mp3|ogg))$/);
+    if (mol && request.method === 'GET') {
+      const cfg = await openListConfig(env);
+      if (!cfg) return json({ error: '音频不存在' }, 404);
+      const key = mol[1];
+      const h = new Headers();
+      h.set('Content-Type', audioMimeByExt(mol[2]));
+      h.set('Cache-Control', 'public, max-age=86400');
+      h.set('Accept-Ranges', 'bytes');
+      h.set('Access-Control-Allow-Origin', '*');
+      h.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+      const range = request.headers.get('Range');
+      let up;
+      try {
+        const hdrs = { Authorization: cfg.auth, 'User-Agent': OPENLIST_UA };
+        if (range) hdrs.Range = range;
+        up = await fetch(openListUrl(cfg, key), { headers: hdrs });
+      } catch { return json({ error: '云盘音频读取失败' }, 502); }
+      if (!up.ok && up.status !== 206) return json({ error: '云盘音频不存在' }, up.status === 404 ? 404 : 502);
+      const cl = up.headers.get('Content-Length');
+      if (cl) h.set('Content-Length', cl);
+      const cr = up.headers.get('Content-Range');
+      if (cr) h.set('Content-Range', cr);
+      return new Response(up.body, { status: up.status === 206 ? 206 : 200, headers: h });
     }
 
     return json({ error: 'Not Found' }, 404);

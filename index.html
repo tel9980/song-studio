@@ -325,6 +325,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
         <div class="btnrow">
           <button class="btn btn-ghost" id="downloadAudio">⬇️ 下载音频到本机</button>
           <button class="btn btn-ghost" id="shareBtn">🔗 分享这首歌</button>
+          <button class="btn btn-ghost" id="shareRevoke" hidden>🚫 撤销上次分享</button>
           <button class="btn btn-ghost" id="useSongMv">🎬 拿这首做 MV</button>
         </div>
       </div>
@@ -358,6 +359,18 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
               <option value="9:16">9:16 竖屏（抖音/小红书）</option>
             </select>
           </label>
+          <label class="hints" style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--dim)">清晰度
+            <select id="mvQuality" aria-label="MV 清晰度" style="padding:7px 10px;font-size:12.5px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px">
+              <option value="720">720p（快）</option>
+              <option value="1080">1080p（清，导出更慢）</option>
+            </select>
+          </label>
+          <label class="hints" style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--dim)">帧率
+            <select id="mvFps" aria-label="MV 帧率" style="padding:7px 10px;font-size:12.5px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px">
+              <option value="30">30 fps</option>
+              <option value="24">24 fps</option>
+            </select>
+          </label>
           <button class="btn btn-ghost" id="mvUseSong">🎧 用成曲音频</button>
           <label class="btn btn-ghost" style="display:inline-flex;align-items:center;margin:0">📁 选本机音频
             <input id="mvFile" type="file" accept="audio/*" aria-label="选择本机音频文件" style="display:none"></label>
@@ -383,6 +396,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
             <div class="tlbar">
               <button class="btn btn-ghost" id="tlApply">✅ 应用时间轴</button>
               <button class="btn btn-ghost" id="tlReset">↻ 恢复自动</button>
+              <button class="btn btn-ghost" id="tlAuto">⚡ 按音频自动对齐</button>
             </div>
             <div class="tlbar" style="margin-top:8px">
               <textarea id="tlText" rows="3" aria-label="粘贴 SRT 或 LRC 字幕文本" placeholder="粘贴 SRT（00:12,500 --> 00:15,200）或 LRC（[00:12.50]歌词），点「按字幕对齐」" style="flex:1;min-width:180px;padding:8px;background:#0a0c18;color:var(--text);border:1px solid var(--line);border-radius:8px;font-size:12px"></textarea>
@@ -452,12 +466,12 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     </p>
   </details>
 
-  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.19.1（AI 写词 + 免费出歌 + 一键示例 + 本机音频缓存 + 歌词 MV + 分享）</footer>
+  <footer>一语成歌 · 让每个人都能把一句话变成一首歌 · v1.20.0（AI 写词 + 免费出歌 + 双 Space 备用 + 本机音频缓存 + 歌词 MV + 分享）</footer>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="lib/song-utils.js?v=20270101151623"></script>
-<script src="app.js?v=20270101151623"></script>
+<script src="lib/song-utils.js?v=20270102011410"></script>
+<script src="app.js?v=20270102011410"></script>
 <!-- vendor/ccapture.umd.min.js 改为点「导出 MP4」时按需加载（见 app.js loadCcapture），首屏不再下载 114KB -->
 </body>
 </html>

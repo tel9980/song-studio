@@ -2,6 +2,11 @@ name = "song-studio-api"
 main = "index.js"
 compatibility_date = "2025-01-01"
 
+# 非敏感变量（账号密码走 secret：wrangler secret put OPENLIST_USER / OPENLIST_PASS）
+[vars]
+# 天翼云盘归档目录（OpenList WebDAV）。URL 有默认值 https://ol.1211.cc.cd，可用 OPENLIST_URL 覆盖
+OPENLIST_DIR = "天翼云盘/cf/song-studio"
+
 [[kv_namespaces]]
 binding = "TASKS_KV"
 id = "c82d4a58e0d249bf8e88427d9238f579"

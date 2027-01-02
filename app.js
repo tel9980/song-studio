@@ -266,6 +266,8 @@
         length: $('length').value, lyricMode: $('lyricMode').value,
         lyrics: $('lyrics').value, prompt: $('prompt').value,
         mvStyle: $('mvStyle').value, mvRatio: $('mvRatio') ? $('mvRatio').value : '16:9',
+        mvQuality: $('mvQuality') ? $('mvQuality').value : '720',
+        mvFps: $('mvFps') ? $('mvFps').value : '30',
         ts: Date.now()
       }));
     } catch { /* 空间满则忽略 */ }
@@ -287,6 +289,8 @@
     if (typeof d.prompt === 'string') $('prompt').value = d.prompt;
     if (d.mvStyle && [...$('mvStyle').options].some(o => o.value === d.mvStyle)) $('mvStyle').value = d.mvStyle;
     if ($('mvRatio') && ['16:9', '9:16'].includes(d.mvRatio)) $('mvRatio').value = d.mvRatio;
+    if ($('mvQuality') && ['720', '1080'].includes(d.mvQuality)) $('mvQuality').value = d.mvQuality;
+    if ($('mvFps') && ['24', '30'].includes(d.mvFps)) $('mvFps').value = d.mvFps;
   }
   function toast(msg, action) {
     const t = $('toast');
@@ -699,6 +703,28 @@
     });
     if (!navigator.onLine) setOffline();
     $('downloadAudio').addEventListener('click', downloadAudio);
+    refreshShareRevoke();
+    $('shareRevoke').addEventListener('click', async () => {
+      const list = shareMineList();
+      if (!list.length) return;
+      const last = list[0];
+      const btn = $('shareRevoke');
+      btn.disabled = true; btn.textContent = '⏳ 撤销中…';
+      try {
+        const r = await fetch(API_BASE + '/api/share/' + encodeURIComponent(last.id) + '/revoke', {
+          method: 'POST', headers: apiHeaders(),
+          body: JSON.stringify({ token: last.token })
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || '撤销失败');
+        try { localStorage.setItem(SHARE_LOCAL_KEY, JSON.stringify(list.slice(1))); } catch { /* ignore */ }
+        toast('分享链接已撤销，别人打不开了');
+      } catch (e) {
+        toast('撤销失败：' + (e && e.message || e));
+      } finally {
+        btn.disabled = false; btn.textContent = '🚫 撤销上次分享'; refreshShareRevoke();
+      }
+    });
     $('shareBtn').addEventListener('click', async () => {
       const cur = state.current || {};
       const title = ($('songTitle').value || cur.title || '').trim();
@@ -707,16 +733,19 @@
       const btn = $('shareBtn');
       btn.disabled = true; btn.textContent = '⏳ 生成分享链接…';
       try {
+        const revokeToken = newRevokeToken();
         const r = await fetch(API_BASE + '/api/share', {
           method: 'POST', headers: apiHeaders(),
           body: JSON.stringify({
             title, lyrics, styles: [...state.styles],
             mood: $('mood').value, voice: $('voice').value,
-            audioUrl: cur.audioUrl || ''
+            audioUrl: cur.audioUrl || '',
+            revokeToken
           })
         });
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d.error || '分享失败');
+        if (d.id) shareMineSave({ id: d.id, token: revokeToken, title, at: Date.now() });
         let copied = false;
         try { await navigator.clipboard.writeText(d.url); copied = true; } catch { /* 剪贴板不可用 */ }
         toast(copied ? '分享链接已复制，发给朋友就能听' : '分享链接已生成', { label: '打开看看', fn: () => window.open(d.url, '_blank') });
@@ -1456,6 +1485,82 @@
     toast('已恢复按字数自动分配时间');
   }
 
+  // 歌词时间轴自动对齐：用音频能量包络找出发声区间，句子按字数铺进去，
+  // 每个切换点再在 ±1.2s 内吸附到「声音突然变大」的位置（大概就是唱到下一句的地方）。
+  async function autoAlignTimeline() {
+    const tl = mv.timeline;
+    if (!tl.length) return toast('先写好歌词，再来对齐');
+    if (!mvHasAudioSrc()) return toast('先给 MV 加一段音频（用成曲音频 / 选本机音频），才能自动对齐');
+    const btn = $('tlAuto');
+    const label = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 对齐中…'; }
+    try {
+      const total = mvDuration();
+      const buf = await mvAudioBuffer(total);
+      if (!buf) throw new Error('decode');
+      const hop = 0.05;
+      const win = Math.max(1, Math.floor(buf.sampleRate * hop));
+      const nch = Math.min(2, buf.numberOfChannels);
+      const chs = [];
+      for (let c = 0; c < nch; c++) chs.push(buf.getChannelData(c));
+      const frames = Math.max(1, Math.floor(buf.length / win));
+      const env = new Float32Array(frames);
+      for (let f = 0; f < frames; f++) {
+        let sum = 0; const s = f * win;
+        for (let i = 0; i < win; i++) {
+          let v = 0;
+          for (let c = 0; c < nch; c++) v += chs[c][s + i] || 0;
+          v /= nch; sum += v * v;
+        }
+        env[f] = Math.sqrt(sum / win);
+      }
+      let peak = 0;
+      for (let f = 0; f < frames; f++) if (env[f] > peak) peak = env[f];
+      if (!peak) throw new Error('silent');
+      const th = peak * 0.06;
+      let first = 0; while (first < frames && env[first] < th) first++;
+      let last = frames - 1; while (last > first && env[last] < th) last--;
+      const singStart = first * hop, singEnd = Math.min(total, (last + 1) * hop);
+      if (singEnd - singStart < 4) throw new Error('short');
+      // 在 ±band 秒内找环境音能量上升最陡的一帧，作为切句点
+      const snap = (t, band, lo, hi) => {
+        const f0 = Math.max(1, Math.floor((t - band) / hop));
+        const f1 = Math.min(frames - 1, Math.ceil((t + band) / hop));
+        let best = -1, bestD = 0;
+        for (let f = f0; f <= f1; f++) {
+          const d = env[f] - env[f - 1];
+          if (d > bestD && env[f] > th * 0.5) { bestD = d; best = f; }
+        }
+        const tt = best >= 0 ? best * hop : t;
+        return Math.max(lo, Math.min(hi, tt));
+      };
+      const weights = tl.map(s => Math.max(2, Array.from(String(s.text || '')).length));
+      const sumW = weights.reduce((a, b) => a + b, 0) || 1;
+      const bounds = [singStart];
+      let acc = 0;
+      for (let i = 0; i < tl.length - 1; i++) {
+        acc += weights[i];
+        const guess = singStart + (singEnd - singStart) * acc / sumW;
+        const t = snap(guess, 1.2, bounds[i] + 0.6, singEnd - 0.6);
+        bounds.push(t);
+      }
+      bounds.push(singEnd);
+      const ov = [];
+      for (let i = 0; i < tl.length; i++) {
+        ov.push({ start: Math.round(bounds[i] * 10) / 10, end: Math.round(bounds[i + 1] * 10) / 10 });
+      }
+      if (state.current) { state.current.tlOverride = ov; saveSongs(); }
+      mvRefreshTimeline();
+      if (mv.story.length) mv.story.forEach((s, i) => { if (mv.timeline[i]) { s.start = mv.timeline[i].start; s.end = mv.timeline[i].end; } });
+      renderTlEditor(); drawMv(0);
+      toast('时间轴已按音频自动对齐，还能继续手动微调');
+    } catch (e) {
+      toast('这段音频读不出来（可能是跨域或格式问题）—— 可以手动点「打点」或换本机音频再试');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = label || '⚡ 按音频自动对齐'; }
+    }
+  }
+
   function mvStopLoop() {
     if (mv.raf) cancelAnimationFrame(mv.raf);
     mv.raf = 0; mv.playing = false;
@@ -1517,19 +1622,31 @@
     mvWidthCache.set(key, w);
     return w;
   }
-  function applyMvRatio() {
-    const c = $('mvCanvas'); if (!c) return;
+  // 逻辑画面固定 1280x720 / 720x1280（绘制坐标都按这个尺寸写死），
+  // 选 1080p 时把 canvas 像素尺寸放大 1.5 倍、绘制整体缩放，字幕和动效跟着变清。
+  function mvStage() {
     const vertical = $('mvRatio') && $('mvRatio').value === '9:16';
-    c.width = vertical ? 720 : 1280;
-    c.height = vertical ? 1280 : 720;
-    c.classList.toggle('ratio-9-16', vertical);
+    const S = ($('mvQuality') && $('mvQuality').value === '1080') ? 1.5 : 1;
+    return { c: $('mvCanvas'), vertical, S, W: vertical ? 720 : 1280, H: vertical ? 1280 : 720 };
+  }
+  function mvFps() {
+    const v = Number($('mvFps') && $('mvFps').value);
+    return v === 24 || v === 30 ? v : 30;
+  }
+  function applyMvRatio() {
+    const st = mvStage(); const c = st.c; if (!c) return;
+    c.width = Math.round(st.W * st.S);
+    c.height = Math.round(st.H * st.S);
+    c.classList.toggle('ratio-9-16', st.vertical);
     mvPaintCache = null; mvWidthCache.clear();
     drawMv(0);
   }
   function drawMv(t) {
-    const c = $('mvCanvas'); if (!c) return;
-    const ctx = c.getContext('2d'); const W = c.width, H = c.height;
-    const V = H > W; // 9:16 竖屏
+    const st = mvStage(); const c = st.c; if (!c) return;
+    const ctx = c.getContext('2d');
+    const W = st.W, H = st.H;
+    ctx.setTransform(st.S, 0, 0, st.S, 0, 0);
+    const V = st.vertical; // 9:16 竖屏
     const P = mvPaint(W, H), th = P.theme;
     ctx.clearRect(0, 0, W, H);
     ctx.drawImage(P.bg, 0, 0);
@@ -1758,7 +1875,7 @@
   async function recordMvLegacy(canvas, total) {
     const a = $('mvAudio');
     let stream;
-    try { stream = canvas.captureStream(30); } catch { return toast('浏览器不支持画面录制，请改用下载字幕 + 剪映'); }
+    try { stream = canvas.captureStream(mvFps()); } catch { return toast('浏览器不支持画面录制，请改用下载字幕 + 剪映'); }
     let hasAudio = false;
     try {
       if (mvHasAudioSrc() && a.captureStream) {
@@ -1815,7 +1932,7 @@
 
   async function recordMvCcapture(canvas, total) {
     const CC = await loadCcapture();
-    const fps = 30;
+    const fps = mvFps();
     const frameLimit = Math.max(1, Math.ceil(total * fps));
     let audioBuf = await mvAudioBuffer(total);
     const hasAudio = !!audioBuf;
@@ -1961,6 +2078,27 @@
       }, 'image/png');
     }
   }
+  // 分享撤销凭证只存在这台浏览器里：别人拿到分享 id 也删不掉，创建者可以撤销
+  const SHARE_LOCAL_KEY = 'song_share_mine';
+  function shareMineList() {
+    try { const a = JSON.parse(localStorage.getItem(SHARE_LOCAL_KEY) || '[]'); return Array.isArray(a) ? a : []; }
+    catch { return []; }
+  }
+  function shareMineSave(entry) {
+    const list = shareMineList().filter(x => x && x.id !== entry.id);
+    list.unshift(entry);
+    try { localStorage.setItem(SHARE_LOCAL_KEY, JSON.stringify(list.slice(0, 20))); } catch { /* ignore */ }
+    refreshShareRevoke();
+  }
+  function refreshShareRevoke() {
+    const btn = $('shareRevoke');
+    if (btn) btn.hidden = !shareMineList().length;
+  }
+  function newRevokeToken() {
+    const b = new Uint8Array(18);
+    crypto.getRandomValues(b);
+    return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
   function shareCopyText() {
     const title = $('songTitle').value || state.current?.title || '未命名';
     const lines = bestLines();
@@ -2023,6 +2161,8 @@
     renderTlEditor();
     const ratio = $('mvRatio');
     if (ratio) ratio.addEventListener('change', () => { applyMvRatio(); saveDraft(); });
+    const quality = $('mvQuality');
+    if (quality) quality.addEventListener('change', () => { applyMvRatio(); saveDraft(); });
     const theme = $('mvTheme');
     if (theme) theme.addEventListener('change', () => { mvPaintCache = null; drawMv(0); saveDraft(); });
     const a = $('mvAudio');
@@ -2074,6 +2214,8 @@
     $('mvCopyStory').addEventListener('click', copyStory);
     $('tlApply').addEventListener('click', applyTlEditor);
     $('tlReset').addEventListener('click', resetTlEditor);
+    const tlAuto = $('tlAuto');
+    if (tlAuto) tlAuto.addEventListener('click', autoAlignTimeline);
     $('tlEditor').addEventListener('click', e => {
       const btn = e.target.closest('button[data-tap]'); if (!btn) return;
       const i = Number(btn.dataset.tap);
