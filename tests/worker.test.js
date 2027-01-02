@@ -3,7 +3,7 @@
  * 用法：npx vitest run tests/worker.test.js
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 
 // ---- 从 worker/index.js 导出的纯函数 ----
 // 实际部署时这些函数在 Worker isolate 内，这里用 copy 测试逻辑
@@ -272,18 +272,24 @@ describe('refundLimit（v1.13 失败退次数）', () => {
   });
 });
 
-describe('ACE 备用 Space 池（v1.14）', () => {
-  const DEPS = { ACE_SPACE_DEFAULT: 'https://a.hf.space' };
+describe('ACE 备用 Space 池（v1.14；v1.20.1 起实现在 worker/lib/ace.js）', () => {
+  // P2-9 拆分后 ACE 函数住进 worker/lib/ace.js；这里从模块直接 import 真实现来测
+  let realAceSpaces, realAceSubmit, moduleDefaultSpace;
+  beforeAll(async () => {
+    const m = await import('../worker/lib/ace.js');
+    realAceSpaces = m.aceSpaces;
+    realAceSubmit = m.aceSubmit;
+    moduleDefaultSpace = m.ACE_SPACE_DEFAULT;
+  });
+  const DEPS = {};
   it('没配 ACE_SPACE 时用默认 Space', () => {
-    const fn = loadWorkerFn('aceSpaces', fetch, DEPS);
-    expect(fn({})).toEqual(['https://a.hf.space']);
-    expect(fn(null)).toEqual(['https://a.hf.space']);
+    expect(realAceSpaces({})).toEqual(moduleDefaultSpace.split(','));
+    expect(realAceSpaces(null)).toEqual(moduleDefaultSpace.split(','));
   });
   it('支持逗号/中文逗号/空白分隔，去掉尾部斜杠并去重', () => {
-    const fn = loadWorkerFn('aceSpaces', fetch, DEPS);
-    expect(fn({ ACE_SPACE: 'https://a.hf.space/, https://b.hf.space，https://a.hf.space' }))
+    expect(realAceSpaces({ ACE_SPACE: 'https://a.hf.space/, https://b.hf.space，https://a.hf.space' }))
       .toEqual(['https://a.hf.space', 'https://b.hf.space']);
-    expect(fn({ ACE_SPACE: '  ,  ' })).toEqual(['https://a.hf.space']);
+    expect(realAceSpaces({ ACE_SPACE: '  ,  ' })).toEqual([moduleDefaultSpace]);
   });
   it('第一个 Space 提交失败时自动换下一个', async () => {
     const calls = [];
@@ -294,17 +300,8 @@ describe('ACE 备用 Space 池（v1.14）', () => {
       }
       return { ok: true, status: 200, text: async () => JSON.stringify({ event_id: 'evt-1' }) };
     };
-    const fn = loadWorkerFn('aceSubmit', fakeFetch, {
-      aceSpaces: () => ['https://a.hf.space', 'https://b.hf.space'],
-      aceCaption: () => 'cap',
-      cleanLyricsForAce: (x) => x,
-      aceDuration: () => 60,
-      sleep: async () => {},
-      aceSpaceParams: async () => null,
-      aceBuildData: (p, o, legacy) => legacy,
-      ACE_SPACE_PARAMS: new Map()
-    });
-    const r = await fn({ HF_TOKEN: 't' }, { voice: '女声', lyrics: 'hello', length: 'short' });
+    const r = await realAceSubmit({ HF_TOKEN: 't', ACE_SPACE: 'https://a.hf.space,https://b.hf.space' },
+      { voice: '女声', lyrics: 'hello', length: 'short' }, { tries: 1, _fetch: fakeFetch });
     expect(r.eventId).toBe('evt-1');
     expect(r.space).toBe('https://b.hf.space');
     expect(calls[0]).toContain('a.hf.space');
